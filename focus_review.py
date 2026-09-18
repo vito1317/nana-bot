@@ -14,6 +14,7 @@ from pathlib import Path
 import discord
 
 import config
+import guild_config
 import llm_client
 
 logger = logging.getLogger("nana.focus_review")
@@ -181,15 +182,17 @@ async def intercept(message: discord.Message, bot: discord.Client) -> bool:
     """攔截名單成員訊息；成功攔截時回傳 True。"""
     if message.guild is None or message.author.id not in config.FOCUS_WATCHED_USERS:
         return False
-    if not config.FOCUS_REVIEW_CHANNEL_ID:
-        logger.warning("重點關注名單非空，但尚未設定審核頻道")
+    # 審核頻道按伺服器設定 —— 不然 A 伺服器的待審訊息會被送到 B 伺服器去
+    review_channel_id = guild_config.get(message.guild.id, "FOCUS_REVIEW_CHANNEL_ID")
+    if not review_channel_id:
+        logger.warning("重點關注名單非空，但這個伺服器尚未設定審核頻道")
         return False
-    review_channel = bot.get_channel(config.FOCUS_REVIEW_CHANNEL_ID)
+    review_channel = bot.get_channel(review_channel_id)
     if review_channel is None:
         try:
-            review_channel = await bot.fetch_channel(config.FOCUS_REVIEW_CHANNEL_ID)
+            review_channel = await bot.fetch_channel(review_channel_id)
         except discord.HTTPException:
-            logger.error("找不到重點關注審核頻道 %s", config.FOCUS_REVIEW_CHANNEL_ID)
+            logger.error("找不到重點關注審核頻道 %s", review_channel_id)
             return False
 
     blobs: list[tuple[str, bytes]] = []
@@ -256,7 +259,8 @@ async def intercept(message: discord.Message, bot: discord.Client) -> bool:
     )
 
     # 附件不能只靠文字模型可靠判斷，因此即使在 AI 模式也轉人工，避免未審附件外流。
-    if config.FOCUS_REVIEW_MODE == "ai" and not blobs and message.content.strip():
+    if guild_config.get(message.guild.id, "FOCUS_REVIEW_MODE") == "ai" \
+            and not blobs and message.content.strip():
         result = await ai_decide(message.content)
         if result is not None:
             decision, reason = result
@@ -420,26 +424,31 @@ class FocusControlView(discord.ui.View):
 
     @discord.ui.button(label="人工審核", style=discord.ButtonStyle.success, emoji="👤", row=1)
     async def manual(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        config.FOCUS_REVIEW_MODE = "manual"
-        config.save_settings()
-        await interaction.response.edit_message(embed=control_embed(), view=self)
+        gid = getattr(interaction.guild, "id", None)
+        if gid:
+            guild_config.set(gid, "FOCUS_REVIEW_MODE", "manual", by=interaction.user.id)
+        await interaction.response.edit_message(embed=control_embed(gid), view=self)
 
     @discord.ui.button(label="AI 審核", style=discord.ButtonStyle.success, emoji="🤖", row=1)
     async def ai(self, _button: discord.ui.Button, interaction: discord.Interaction):
-        config.FOCUS_REVIEW_MODE = "ai"
-        config.save_settings()
-        await interaction.response.edit_message(embed=control_embed(), view=self)
+        gid = getattr(interaction.guild, "id", None)
+        if gid:
+            guild_config.set(gid, "FOCUS_REVIEW_MODE", "ai", by=interaction.user.id)
+        await interaction.response.edit_message(embed=control_embed(gid), view=self)
 
 
-def control_embed() -> discord.Embed:
-    channel = f"<#{config.FOCUS_REVIEW_CHANNEL_ID}>" if config.FOCUS_REVIEW_CHANNEL_ID else "❌ 未設定"
+def control_embed(guild_id: int | None = None) -> discord.Embed:
+    ch_id = guild_config.get(guild_id, "FOCUS_REVIEW_CHANNEL_ID")
+    channel = f"<#{ch_id}>" if ch_id else "❌ 未設定"
     embed = discord.Embed(title="🔎 重點關注控制台", color=0x5865F2)
     embed.add_field(name="審核頻道", value=channel, inline=True)
     embed.add_field(name="關注人數", value=str(len(config.FOCUS_WATCHED_USERS)), inline=True)
     embed.add_field(name="待審訊息", value=str(pending_count()), inline=True)
     embed.add_field(
         name="審核模式",
-        value="🤖 AI 審核" if config.FOCUS_REVIEW_MODE == "ai" else "👤 人工審核",
+        value=("🤖 AI 審核"
+               if guild_config.get(guild_id, "FOCUS_REVIEW_MODE") == "ai"
+               else "👤 人工審核"),
         inline=True,
     )
     embed.description = "所有名單成員的伺服器發言都會先被攔截，管理員核准後才重新發佈。"

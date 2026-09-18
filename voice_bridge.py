@@ -118,6 +118,9 @@ class VoiceBridge:
         self._wake_last_voice: float = 0.0
         self._wake_uid: Optional[int] = None
         self._voice_transcript: deque = deque(maxlen=30)
+        # 她現在待在哪個伺服器的語音頻道（/join 時設定）。
+        # 角色設定是按伺服器的，語音這條路也要拿得到，不然講話的個性會跟文字不一樣。
+        self.guild_id: Optional[int] = None
 
     def is_awake(self) -> bool:
         if not getattr(config, "VOICE_WAKE_ENABLED", False):
@@ -171,7 +174,8 @@ class VoiceBridge:
                 if handled and not say and res.context and _llm:
                     say = await _llm.generate_support_response(
                         user_message="[語音使用者] 說：" + text,
-                        memory_context="\n\n## 你剛剛幫他做的事\n" + res.context) or ""
+                        memory_context="\n\n## 你剛剛幫他做的事\n" + res.context,
+                        guild_id=self.guild_id) or ""
             except Exception as e:  # noqa: BLE001
                 logger.warning("語音 agent 失敗：%s", e)
             # 記憶抽取（背景學習，不論是否指令）
@@ -243,7 +247,8 @@ class VoiceBridge:
         joined = "。".join(lines[-20:])
         async def _s():
             return await _llm.generate_support_response(
-                user_message="請用溫暖簡短的語氣，幫我總結我剛剛講的重點：\n" + joined)
+                user_message="請用溫暖簡短的語氣，幫我總結我剛剛講的重點：\n" + joined,
+                guild_id=self.guild_id)
         try:
             summary = _aio.run(_s())
         except Exception as e:  # noqa: BLE001

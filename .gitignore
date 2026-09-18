@@ -5,6 +5,11 @@ venv/
 __pycache__/
 *.pyc
 *.db
+# 備份檔不是 .db 結尾，上面那條擋不到。這些檔案裡有刪掉的訊息原文、
+# 使用者 ID 和對話內容 —— 這個 repo 是公開的，絕對不能進去。
+*.db.backup-*
+*.db-wal
+*.db-shm
 focus_review.db*
 logs/
 recordings/

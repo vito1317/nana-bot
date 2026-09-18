@@ -17,6 +17,7 @@ from typing import Optional
 import httpx
 
 import config
+import guild_config
 
 logger = logging.getLogger("nana.llm")
 
@@ -118,6 +119,7 @@ async def generate_support_response(
     user_message: str | list[dict],
     conversation_history: list[dict] | None = None,
     memory_context: str = "",
+    guild_id: int | None = None,
 ) -> Optional[str]:
     """根據使用者訊息產生情緒支持回應（使用 Gemma 4）。
 
@@ -127,9 +129,11 @@ async def generate_support_response(
     """
     # 現在時間一定要帶 —— 沒帶的話問「現在幾點」它會跑去搜尋，然後拿到 UTC
     # 的日期答錯；「明天」「今天」這類日常相對時間也會亂掉。
+    # 角色設定是**按伺服器**的：同一個奈奈在不同社群可以有不同個性
+    # （安全底線那段由 guild_config 固定接上，改不掉）。
     messages = [{
         "role": "system",
-        "content": config.SYSTEM_PROMPT + now_context() + memory_context,
+        "content": guild_config.system_prompt(guild_id) + now_context() + memory_context,
     }]
 
     if conversation_history:
@@ -469,3 +473,37 @@ async def review_completion(
         model=config.GEMMA4_MODEL,
         force_json=True,
     )
+
+
+async def decide_ticket(context: str) -> Optional[dict]:
+    """客服單要怎麼處理：分類、回話、要不要處置，一次問完。
+
+    回傳原始 dict，驗證與收斂交給 tickets.py —— 那邊還有一整層硬規則，
+    模型說要刪不代表真的刪得成。這裡只負責把話問到、把 JSON 拿回來。
+    """
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.TICKET_DECIDER_PROMPT},
+            {"role": "user", "content": context},
+        ],
+        temperature=0.2,   # 低一點：這是判斷題，不是創作題
+        max_tokens=700,
+        timeout=60.0,
+        force_json=True,
+    )
+    if not result:
+        return None
+
+    try:
+        cleaned = result.strip()
+        if "```" in cleaned:
+            m = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", cleaned, re.DOTALL)
+            if m:
+                cleaned = m.group(1).strip()
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        data = json.loads(m.group() if m else cleaned)
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析客服單判斷結果: %s", result[:200])
+        return None
+
+    return data if isinstance(data, dict) else None

@@ -14,13 +14,22 @@ from typing import Optional
 import discord
 
 import config
+import guild_config
 import llm_client
 
 logger = logging.getLogger("nana.review")
 
 # ── 審核 Prompt ────────────────────────────────────────
 
-REVIEW_PROMPT = """你是一位 Discord 社群的新成員審核員。你需要根據表單內容判斷是否通過。
+# ── 審核提示詞 ─────────────────────────────────────────
+#
+# 拆成「規則」和「輸出格式」兩段是有原因的：規則每個社群都不一樣（下面這份是
+# 病友互助空間的），要讓管理員用指令改；但輸出格式不能讓他們動 ——
+# 少了那段 JSON，模型回的東西解析不出來，整個審核當場停擺。
+#
+# 預設值就是目前正在跑的這份，管理員沒改過的伺服器行為完全不變。
+
+REVIEW_RULES = """你是一位 Discord 社群的新成員審核員。你需要根據表單內容判斷是否通過。
 本社群為病友互助空間。
 
 ## 判斷規則（符合哪一條就執行對應動作）
@@ -30,7 +39,10 @@ REVIEW_PROMPT = """你是一位 Discord 社群的新成員審核員。你需要�
 3. 若內容出現明顯危險訊號（自殺、自傷），請回傳 "reject"。
 4. 若申請者為病患，且「沒有就醫也沒有諮商」，請回傳 "reject"。
 5. 若內容太短、模糊不清無法判斷，請回傳 "follow_up"。
-6. 排除上述情況，請回傳 "approve"。
+6. 排除上述情況，請回傳 "approve"。"""
+
+#: 這段固定，不隨伺服器設定改變。
+REVIEW_OUTPUT_CONTRACT = """
 
 ## 回覆格式
 請根據以上條件，回傳下列 JSON 結構（只回傳 JSON 即可）：
@@ -45,8 +57,14 @@ REVIEW_PROMPT = """你是一位 Discord 社群的新成員審核員。你需要�
 ```
 """
 
-FOLLOWUP_PROMPT = """你是 Discord 社群的新成員審核員。這位用戶之前提交了入會表單，但資訊不夠明確，你已經追問了問題。
-現在用戶回覆了，請根據所有對話內容，重新判斷是否通過審核。
+REVIEW_PROMPT = REVIEW_RULES + REVIEW_OUTPUT_CONTRACT
+
+#: 追問那一輪的框架。判斷規則刻意不寫死在這裡，而是把上面那份（或伺服器自訂的）
+#: 接進來 —— 不然管理員改了審核標準，追問時又會用回舊標準，同一個人前後兩套規則。
+FOLLOWUP_FRAME = """{rules}
+
+# 這位用戶之前提交了入會表單，但資訊不夠明確，你已經追問了問題。
+# 現在用戶回覆了，請根據所有對話內容，重新判斷是否通過審核。
 
 ## 原始表單
 {form_content}
@@ -54,26 +72,11 @@ FOLLOWUP_PROMPT = """你是 Discord 社群的新成員審核員。這位用戶�
 ## 追問歷史
 {conversation}
 
-## 判斷規則
-
-1. 若明確為「健康來交友」，請回傳 "reject"。
-2. 若明確為「家屬/陪同者」，請回傳 "redirect_admin"。
-3. 若有危險訊號（自殺、自傷等），請回傳 "reject"。
-4. 若為病患但「未就醫未諮商」，請回傳 "reject"。
-5. 若依然模糊不清，請回傳 "follow_up" 繼續追問。
-6. 其他情況都沒問題，請回傳 "approve"。
-
-## 回覆格式
-請回傳下列 JSON 結構（只回傳 JSON）：
-```json
-{{
-  "decision": "approve" | "reject" | "follow_up" | "redirect_admin",
-  "reason": "簡短說明原因",
-  "follow_up_question": "如果需要繼續追問，這裡放問題",
-  "risk_level": 1-5
-}}
-```
+## 補充
+- 若依然模糊不清，請回傳 "follow_up" 繼續追問。
 """
+
+FOLLOWUP_PROMPT = FOLLOWUP_FRAME.replace("{rules}", REVIEW_RULES) + REVIEW_OUTPUT_CONTRACT
 
 
 # ── 表單欄位 ───────────────────────────────────────────
@@ -160,18 +163,24 @@ def extract_json(text: str) -> Optional[dict]:
         return None
 
 
-def detect_form(content: str) -> bool:
-    """偵測訊息是否為表單格式"""
+def detect_form(content: str, guild_id: int | None = None) -> bool:
+    """偵測訊息是否為表單格式。
+
+    欄位名稱**按伺服器**設定（/settings form_fields）—— 每個社群的入群表單長得不一樣，
+    寫死成「我叫／我從這裡來…」的話，別的伺服器貼表單她根本認不出來。
+    """
+    fields = guild_config.form_fields(guild_id)
     matched = 0
-    for f in FORM_FIELDS:
+    for f in fields:
         if f in content:
             matched += 1
     # 至少匹配 3 個欄位就算是表單
     return matched >= 3
 
 
-def parse_form(content: str) -> dict[str, str]:
-    """解析表單欄位內容"""
+def parse_form(content: str, guild_id: int | None = None) -> dict[str, str]:
+    """解析表單欄位內容（欄位名稱按伺服器設定）"""
+    fields = guild_config.form_fields(guild_id)
     result = {}
     lines = content.split("\n")
     current_field = None
@@ -180,7 +189,7 @@ def parse_form(content: str) -> dict[str, str]:
     for line in lines:
         stripped = line.strip()
         found_field = False
-        for f in FORM_FIELDS:
+        for f in fields:
             if stripped.startswith(f):
                 if current_field:
                     result[current_field] = "\n".join(current_value).strip()
@@ -200,10 +209,10 @@ def parse_form(content: str) -> dict[str, str]:
     return result
 
 
-async def ai_review(form_content: str) -> Optional[dict]:
-    """使用 AI 審核表單"""
+async def ai_review(form_content: str, guild_id: int | None = None) -> Optional[dict]:
+    """使用 AI 審核表單（規則按伺服器設定，輸出格式由程式固定接上）"""
     messages = [
-        {"role": "system", "content": REVIEW_PROMPT},
+        {"role": "system", "content": guild_config.review_prompt(guild_id)},
         {"role": "user", "content": f"以下是新成員提交的入會表單：\n\n{form_content}"},
     ]
 
@@ -220,7 +229,8 @@ async def ai_review(form_content: str) -> Optional[dict]:
     return parsed
 
 
-async def ai_followup_review(pending: PendingReview) -> Optional[dict]:
+async def ai_followup_review(pending: PendingReview,
+                             guild_id: int | None = None) -> Optional[dict]:
     """使用 AI 根據追問對話重新審核"""
     import json
 
@@ -229,10 +239,8 @@ async def ai_followup_review(pending: PendingReview) -> Optional[dict]:
         for m in pending.conversation
     )
 
-    prompt = FOLLOWUP_PROMPT.format(
-        form_content=pending.form_content,
-        conversation=conv_text,
-    )
+    prompt = guild_config.followup_prompt(
+        guild_id, form_content=pending.form_content, conversation=conv_text)
 
     messages = [
         {"role": "system", "content": prompt},
@@ -260,9 +268,13 @@ async def approve_member(
     guild = member.guild
     errors = []
 
+    # 角色是**按伺服器**設定的 —— 不同社群的「已審核」角色 id 當然不一樣
+    remove_id = guild_config.get(guild.id, "REVIEW_REMOVE_ROLE_ID")
+    add_id = guild_config.get(guild.id, "REVIEW_ADD_ROLE_ID")
+
     # 移除舊 role
-    if config.REVIEW_REMOVE_ROLE_ID:
-        role = guild.get_role(config.REVIEW_REMOVE_ROLE_ID)
+    if remove_id:
+        role = guild.get_role(remove_id)
         if role:
             try:
                 await member.remove_roles(role, reason=f"審核通過: {reason}")
@@ -272,11 +284,11 @@ async def approve_member(
             except Exception as e:
                 errors.append(f"移除角色失敗: {e}")
         else:
-            logger.warning("找不到要移除的角色 ID: %d", config.REVIEW_REMOVE_ROLE_ID)
+            logger.warning("找不到要移除的角色 ID: %d", remove_id)
 
     # 加上新 role
-    if config.REVIEW_ADD_ROLE_ID:
-        role = guild.get_role(config.REVIEW_ADD_ROLE_ID)
+    if add_id:
+        role = guild.get_role(add_id)
         if role:
             try:
                 await member.add_roles(role, reason=f"審核通過: {reason}")
@@ -286,7 +298,7 @@ async def approve_member(
             except Exception as e:
                 errors.append(f"加上角色失敗: {e}")
         else:
-            logger.warning("找不到要加上的角色 ID: %d", config.REVIEW_ADD_ROLE_ID)
+            logger.warning("找不到要加上的角色 ID: %d", add_id)
 
     # 發送通過訊息
     embed = discord.Embed(

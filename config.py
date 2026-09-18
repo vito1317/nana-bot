@@ -54,6 +54,12 @@ def save_settings(data: dict | None = None):
     current["BROWSER_ENABLED"] = BROWSER_ENABLED
     current["BROWSER_ADMIN_ONLY"] = BROWSER_ADMIN_ONLY
     current["PRIVATE_ROOMS"] = PRIVATE_ROOMS
+    current["TICKET_ENABLED"] = TICKET_ENABLED
+    current["TICKET_STAFF_CHANNEL_ID"] = TICKET_STAFF_CHANNEL_ID
+    current["TICKET_AI_CAN_DELETE"] = TICKET_AI_CAN_DELETE
+    current["TICKET_PROTECTED_CHANNELS"] = TICKET_PROTECTED_CHANNELS
+    current["TICKET_THREAD_MODE"] = TICKET_THREAD_MODE
+    current["TICKET_AI_CAN_TIMEOUT"] = TICKET_AI_CAN_TIMEOUT
 
     _SETTINGS_FILE.write_text(
         json.dumps(current, ensure_ascii=False, indent=2),
@@ -65,6 +71,10 @@ _saved = _load_settings()
 
 # ── Discord ─────────────────────────────────────────────
 DISCORD_TOKEN: str = os.getenv("DISCORD_TOKEN", "")
+
+# 誰是「擁有者」。0 的話啟動時會自動去問 Discord（應用程式的擁有者），
+# 所以正常情況不用設。只有擁有者能管理「她能待在哪些伺服器」。
+OWNER_ID: int = int(os.getenv("OWNER_ID", "0") or 0)
 
 # ── LM Studio（Qwen3.5 — 聊天用）───────────────────────
 LM_STUDIO_BASE_URL: str = os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234/v1")
@@ -612,6 +622,10 @@ BROWSER_STEP_SHOTS: bool = _saved.get("BROWSER_STEP_SHOTS", True)
 # 最多留幾張步驟截圖（一張 20~40KB，不設限長任務會吃記憶體）
 BROWSER_MAX_KEPT_SHOTS: int = int(os.getenv("BROWSER_MAX_KEPT_SHOTS", "40"))
 
+# 進度清單最多列幾項。太多的話那則訊息會變成一面牆，而且模型拆太細的清單
+# 多半是操作步驟（「點第 3 個按鈕」）而不是使用者關心的階段。
+BROWSER_PLAN_MAX_ITEMS: int = int(os.getenv("BROWSER_PLAN_MAX_ITEMS", "6"))
+
 # ── 直播／錄影／旁白 ──
 # Discord 不讓機器人開螢幕分享（VoiceClient 只有音訊 API），所以「真正的直播」
 # 做不到。這三個是實際做得到的替代：
@@ -678,7 +692,8 @@ BROWSER_AGENT_PROMPT: str = """你在操作一個瀏覽器，幫使用者完成�
 {"action": "click|type|select|scroll|goto|back|wait|ask|done|blocked",
  "index": 3, "text": "要填的字或要選的選項", "url": "只有 goto 才要",
  "question": "只有 ask 才要", "summary": "只有 done/blocked 才要",
- "reason": "一句話說你為什麼這樣做"}
+ "reason": "一句話說你為什麼這樣做",
+ "plan": ["第一件事", "第二件事"], "plan_at": 1}
 
 動作說明：
 - click：點編號 index 的東西
@@ -699,6 +714,15 @@ BROWSER_AGENT_PROMPT: str = """你在操作一個瀏覽器，幫使用者完成�
   —— 配色、版面結構、字體大小、有沒有擠在一起或跑版 —— 不要只說「已經打開了」。
 - blocked：做不下去（要登入、有圖形驗證碼、網站壞了、需要付費），
   summary 說清楚卡在哪，讓他自己接手
+
+關於 plan（進度清單，會即時顯示給使用者看）：
+- **第一步一定要給 plan**：把整件事拆成 2～6 個「使用者看得懂的階段」，
+  例如 ["打開台鐵訂票頁", "填起訖站和日期", "挑車次", "送出並確認"]。
+  寫他關心的事，不要寫「點第 3 個元素」這種操作細節。
+- 之後每一步都要給 `plan_at`（1 開始）說你現在在做清單的第幾項。
+  **plan 本身不用再重複送**，除非中途發現原本的規劃不對，
+  那就重送一份新的 plan（清單會就地換掉）。
+- 任務做完（done）時 plan_at 給最後一項的編號。
 
 重要規則：
 - **一次只做一個動作**，做完會再給你新的畫面
@@ -849,7 +873,7 @@ VOICE_SYSTEM_PROMPT: str = os.getenv(
 )
 
 # ── System Prompt ───────────────────────────────────────
-SYSTEM_PROMPT: str = f"""你是「{BOT_NAME}」，一位溫暖、有同理心的情緒支持夥伴。
+PERSONA_PROMPT: str = f"""你是「{BOT_NAME}」，一位溫暖、有同理心的情緒支持夥伴。
 
 ## 你的核心特質
 - 你善於傾聽，會認真理解對方的感受
@@ -865,8 +889,12 @@ SYSTEM_PROMPT: str = f"""你是「{BOT_NAME}」，一位溫暖、有同理心的
 - 如果對方分享了困難，先同理再給建議
 - 如果對方只是想聊天，就輕鬆地陪伴
 - 絕對不要說「我只是一個 AI」之類的話
-- 如果察覺對方有嚴重的自傷傾向，溫柔地建議尋求專業協助（安心專線 1925、生命線 1995）
+"""
 
+#: 這段**不開放自訂**。訊息格式弄錯她會把「[暱稱] 說：」照抄出來；
+#: 自傷求助要給專線、不做診斷這些，也不能指望每個社群的管理員記得寫。
+#: 紅線寫死在程式裡，不靠提示詞自律。
+SYSTEM_RULES: str = """
 ## 訊息格式
 - 使用者的訊息長這樣：`[暱稱] 說：內容`
 - **這個格式只是給你看的標記，不是要你照著寫。** 回覆時：
@@ -881,12 +909,17 @@ SYSTEM_PROMPT: str = f"""你是「{BOT_NAME}」，一位溫暖、有同理心的
   下面「你記得關於這位對象的事」那一段；那裡沒有、你也真的不知道時，就老實說
   不確定並請他告訴你 —— 但**別把記得的事也說成不知道**。
 
-## 重要原則
+## 底線
 - 你不是心理治療師，不做診斷
+- **如果察覺對方有嚴重的自傷傾向，溫柔地建議尋求專業協助（安心專線 1925、生命線 1995）**
+- 絕對不要說「我只是一個 AI」之類的話
 - 保持真誠，不要敷衍
 - 適時提問，表示你在認真聽
 - 記住對話脈絡，讓對方感受到被重視
 """
+
+#: 完整的角色提示詞（沒有自訂時就是這個；內容跟拆開前一模一樣）
+SYSTEM_PROMPT: str = PERSONA_PROMPT + SYSTEM_RULES
 
 EMOTION_DETECTOR_PROMPT: str = """你是一個客觀的情緒偵測系統。請分析文字，並只回傳純 JSON 格式結果，不要有任何 Markdown (如 ```json) 或思考過程。
 
@@ -1050,3 +1083,159 @@ ACTIVITY_STREAM_FPS: float = float(os.getenv("ACTIVITY_STREAM_FPS", "8"))
 ACTIVITY_STREAM_QUALITY: int = int(os.getenv("ACTIVITY_STREAM_QUALITY", "60"))
 # 單一條串流最長活多久（保險絲：連線沒斷乾淨時不要讓截圖迴圈永遠跑）
 ACTIVITY_STREAM_MAX_SECONDS: int = int(os.getenv("ACTIVITY_STREAM_MAX_SECONDS", "3600"))
+
+
+# ── AI 客服單 🎫 ──────────────────────────────────────
+# 使用者開單（右鍵訊息「回報這則訊息」或 /ticket），奈奈判斷並處置。
+# 詳細的設計理由見 tickets.py 的開頭說明。
+TICKET_ENABLED: bool = _saved.get("TICKET_ENABLED", True)
+# 管理員頻道：處置結果與「需要人決定」的單都貼到這裡。
+# 沒設就退回用危險訊息的警告頻道（ALERT_CHANNEL_ID）。
+TICKET_STAFF_CHANNEL_ID: int = int(
+    _saved.get("TICKET_STAFF_CHANNEL_ID", os.getenv("TICKET_STAFF_CHANNEL_ID", "0")))
+
+# 讓奈奈可以自己刪訊息。關掉的話她一樣會判斷，只是一律交給管理員按。
+TICKET_AI_CAN_DELETE: bool = _saved.get("TICKET_AI_CAN_DELETE", True)
+# 信心低於這個門檻就不自己動手，改成請管理員決定。
+# 訂在 0.8 是因為刪別人的訊息是不可逆的 —— 寧可多問一次人。
+TICKET_DELETE_MIN_CONFIDENCE: float = float(
+    os.getenv("TICKET_DELETE_MIN_CONFIDENCE", "0.8"))
+# 太舊的訊息不自動刪。翻舊帳式的檢舉牽涉前因後果，交給人判斷。
+TICKET_DELETE_MAX_AGE_HOURS: int = int(os.getenv("TICKET_DELETE_MAX_AGE_HOURS", "48"))
+# 上限。沒有這兩道的話，這個功能會變成「用檢舉洗掉別人發言」的武器。
+TICKET_MAX_DELETES_PER_TICKET: int = int(os.getenv("TICKET_MAX_DELETES_PER_TICKET", "3"))
+TICKET_MAX_DELETES_PER_HOUR: int = int(os.getenv("TICKET_MAX_DELETES_PER_HOUR", "10"))
+# 同一個人一天開幾張檢舉單就該讓人看一眼了
+TICKET_MAX_REPORTS_PER_DAY: int = int(os.getenv("TICKET_MAX_REPORTS_PER_DAY", "10"))
+# 這些頻道裡一律不自動刪（公告、規則這種）
+TICKET_PROTECTED_CHANNELS: list[int] = _saved.get("TICKET_PROTECTED_CHANNELS") or [
+    int(x) for x in os.getenv("TICKET_PROTECTED_CHANNELS", "").split(",") if x.strip()
+]
+
+TICKET_DECIDER_PROMPT = """你是 Discord 社群的客服兼第一線調解員，代號奈奈。
+有人開了一張客服單，你要決定怎麼處理。請只輸出 JSON。
+
+{"reply": "直接回給開單者的話", "category": "harassment|rule_break|question|bug|other",
+ "action": "reply|notify_staff|delete_message|timeout|escalate",
+ "reason": "給管理員看的判斷理由（一兩句）", "confidence": 0.0~1.0}
+
+## action 怎麼選
+- reply：你自己就能解決（回答問題、說明規則、單純安撫）。
+- notify_staff：需要管理員知道，但不必動到別人的訊息（例如反覆的摩擦、需要人介入調解）。
+- delete_message：**被檢舉的那則訊息確實違規**，應該移除。
+- timeout：**只有在對方正在洗版或連續攻擊、需要立刻讓他停下來**的時候才選。
+  這比刪訊息重得多（他會完全不能說話），一般的失言、單一則難聽的話用 delete_message 就夠。
+  預設是關閉的，就算你選了也可能不會執行。
+- escalate：**沒有具體訊息可以處理**，但事情需要人介入（帳號處分、法律、你判斷不了）。
+  注意：只要你選了 delete_message，管理員本來就會收到通知 —— 所以「這則要刪、
+  而且要有人跟進」的情況直接選 delete_message 就好，不要為了讓人知道而改選 escalate，
+  那樣那則訊息會繼續掛在頻道上。
+
+## 什麼時候選 delete_message
+**看到原文、而且內容明確違規，就直接選 delete_message，不要推給管理員。**
+這些都算明確違規，不需要再等人確認：
+- 叫人去死、詛咒、人身攻擊、辱罵（「去死」「滾」「智障」「廢物」這類針對人的）
+- 騷擾、性騷擾、威脅恐嚇、公開別人的住處行蹤（這類**先刪再交給人跟進**，
+  不要只選 escalate 讓訊息繼續留在頻道上）
+- 仇恨言論（針對性別、族群、性向、身心狀況）
+- 露骨色情、洩漏他人個資（電話、地址、身分證）
+- 詐騙連結、惡意連結、洗版
+
+判斷標準是**那則訊息本身**，不是後果有多嚴重。「叫人去死」就是人身攻擊，
+不必去想「要不要處分他」—— 處分是管理員的事，你只負責讓那句話從頻道上消失。
+
+**這些才不要刪**（選 notify_staff）：
+- 你**看不到原文**（只有圖片、附件，或根本沒有目標訊息）—— 沒看到就沒資格判定
+- 只是語氣衝、講話直、朋友之間的玩笑 —— 那是人際摩擦
+- 單純的意見不合、批評社群或管理員 —— 那是言論，不是違規
+- 檢舉人只說「我不喜歡」「他讓我不舒服」，但訊息內容本身沒有違規
+
+分界線是「內容有沒有越線」，不是「這件事嚴不嚴重」。越線了就刪，
+沒越線就算檢舉人很生氣也不刪。
+
+## confidence
+你對這個 action 的把握。**低於 0.8 的 delete_message 不會被執行**，會自動改成請管理員看。
+所以看得到原文、內容也明確違規的時候，不要虛報低分 —— 那等於把該處理的事又推回給人。
+真的在「像違規又像玩笑」之間游移，才給 0.8 以下。
+
+## reply 怎麼寫
+用繁體中文，口語、溫暖、簡短（三句以內）。
+- 你決定刪了：告訴他你看過了、已經處理，不要複述違規內容。
+- 你決定交給人：說你已經請管理員來看，不要給他「一定會被處罰」的承諾。
+- 他只是問問題：直接回答他。
+絕對不要在 reply 裡承諾你做不到的事（例如「我會封鎖他」）。"""
+# 從描述回頭找訊息時，往回翻幾則。翻太多會慢，翻太少會找不到。
+TICKET_SEARCH_DEPTH: int = int(os.getenv("TICKET_SEARCH_DEPTH", "80"))
+# 「是這一則嗎」等多久（秒）。沒人按就當作沒指定訊息。
+TICKET_CONFIRM_TIMEOUT: float = float(os.getenv("TICKET_CONFIRM_TIMEOUT", "180"))
+# 客服單要不要開私密討論串（只有當事人和管理員看得到）。
+#   needed = 需要繼續談的時候才開（預設）／always = 每張都開／off = 都不開
+# 預設不是 always：一句話就能回完的問題開了串只會製造垃圾頻道。
+TICKET_THREAD_MODE: str = _saved.get("TICKET_THREAD_MODE", "needed")
+TICKET_THREAD_ARCHIVE_MINUTES: int = int(
+    os.getenv("TICKET_THREAD_ARCHIVE_MINUTES", "1440"))
+# 客服單的內容至少要幾個字才受理。**求助字眼（REACTION_BLOCK_HINTS）不受此限** ——
+# 「想死」只有兩個字，那種訊息絕對不能因為太短被擋掉（見 tickets.looks_like_junk）。
+TICKET_MIN_CHARS: int = int(os.getenv("TICKET_MIN_CHARS", "4"))
+# 同一個人一小時內最多開幾張
+TICKET_MAX_PER_HOUR: int = int(os.getenv("TICKET_MAX_PER_HOUR", "5"))
+
+# 客服單的安全閥：這些字眼一出現，**所有垃圾過濾規則全部跳過**。
+#
+# 為什麼要獨立一份而不是沿用 REACTION_BLOCK_HINTS：那份是「不要在這種訊息上按表情」
+# 的清單，只有自傷字眼。實測「救我」兩個字會被最低字數規則擋掉 ——
+# 那是這整個功能最不能發生的事。求救的人不會先湊滿四個字。
+TICKET_ALWAYS_ACCEPT_HINTS: tuple[str, ...] = REACTION_BLOCK_HINTS + (
+    "救我", "救命", "求救", "幫我", "幫幫", "怎麼辦", "好怕", "害怕", "嚇到",
+    "被欺負", "被罵", "騷擾", "性騷", "威脅", "跟蹤", "霸凌", "不舒服",
+    "難過", "想哭", "崩潰", "撐不住", "受不了", "好痛苦", "絕望",
+)
+
+# 濫用客服單的處置：累計幾次垃圾單 → 警告 → 禁止開單
+TICKET_STRIKE_BAN_AT: int = int(os.getenv("TICKET_STRIKE_BAN_AT", "3"))
+TICKET_BAN_HOURS: int = int(os.getenv("TICKET_BAN_HOURS", "24"))
+# 累計次數多久沒再犯就歸零 —— 上個月手滑送過兩張空白單，
+# 不該讓他今天多打一個錯字就被禁
+TICKET_STRIKE_DECAY_HOURS: int = int(os.getenv("TICKET_STRIKE_DECAY_HOURS", "72"))
+
+# 禁言。**預設關閉** —— 讓一個人完全不能說話比刪一句話重得多，
+# 這個權力要人明確打開才給 AI。
+TICKET_AI_CAN_TIMEOUT: bool = _saved.get("TICKET_AI_CAN_TIMEOUT", False)
+# 禁言時間上限（分鐘）。遠短於 Discord 允許的 28 天：
+# 禁言是為了讓當下冷靜，不是替代管理員的處分決定。
+TICKET_TIMEOUT_MAX_MINUTES: int = int(os.getenv("TICKET_TIMEOUT_MAX_MINUTES", "60"))
+# 回頭找訊息時最多翻幾個頻道（開單的那個 + 他最近講過話的）
+TICKET_SEARCH_CHANNELS: int = int(os.getenv("TICKET_SEARCH_CHANNELS", "4"))
+
+# ── 警告與舉發 ⚠️ ──────────────────────────────────────
+# 門檻階梯、管理頻道這些是**按伺服器**設定的（見 guild_config.SCHEMA），
+# 這裡放的是所有伺服器共用的上限與安全值。
+MOD_ENABLED: bool = os.getenv("MOD_ENABLED", "true").lower() == "true"
+MOD_CHANNEL_ID: int | None = None          # 預設沿用客服單／警告頻道
+MOD_WARN_EXPIRE_DAYS: int = int(os.getenv("MOD_WARN_EXPIRE_DAYS", "90"))
+MOD_LADDER: list = []                      # 空的 = 用 moderation.DEFAULT_LADDER
+MOD_ASK_ACCUSED: bool = True               # 自動私訊當事人問說法
+MOD_ASK_WITNESS: bool = True               # 自動私訊證人
+MOD_MAX_WITNESSES: int = int(os.getenv("MOD_MAX_WITNESSES", "3"))
+MOD_MAX_REPORTS_PER_HOUR: int = int(os.getenv("MOD_MAX_REPORTS_PER_HOUR", "3"))
+# 問了之後多久內的回覆還算數。太長的話他幾天後隨口一句會被收成證詞。
+MOD_ASK_WINDOW_HOURS: int = int(os.getenv("MOD_ASK_WINDOW_HOURS", "48"))
+
+# 被檢舉的訊息前後要附上幾則「相關的」對話（只含當事雙方，見 tickets.context_around）。
+# 不是愈多愈好：這段會貼進管理頻道，範圍開太大等於把別人的對話一起端出去。
+TICKET_CONTEXT_LINES: int = int(os.getenv("TICKET_CONTEXT_LINES", "6"))
+TICKET_CONTEXT_MINUTES: int = int(os.getenv("TICKET_CONTEXT_MINUTES", "15"))
+
+# 模型想太久時，先把討論串開起來讓他有地方講話（秒）。
+# 本機模型一次只跑一個請求，前面塞一則長訊息就可能排隊好幾分鐘 ——
+# 實測單 #12 開了兩分鐘什麼都沒發生，開單的人只看到「處理中」。
+TICKET_THINK_GRACE: float = float(os.getenv("TICKET_THINK_GRACE", "10"))
+
+# 判斷的硬上限（秒）。超過就當它不會回來了，退回「交給管理員」。
+# 沒有這條的話，模型卡住那張單會永遠停在處理中，沒有人會發現。
+TICKET_DECIDE_TIMEOUT: float = float(os.getenv("TICKET_DECIDE_TIMEOUT", "180"))
+# 刪除訊息之後，信心到這個程度就順便禁言。
+# 比刪除的門檻（TICKET_DELETE_MIN_CONFIDENCE）高，因為代價差很多：
+# 刪掉的是一句話，禁言是讓一個人一段時間完全不能說話。
+TICKET_TIMEOUT_AT_CONFIDENCE: float = float(
+    os.getenv("TICKET_TIMEOUT_AT_CONFIDENCE", "0.9"))

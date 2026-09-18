@@ -253,6 +253,7 @@ class Step:
     action: str
     detail: str
     url: str
+    plan_at: int = 0        # 這一步屬於計畫清單的第幾項（1 起算；0 = 不知道）
 
 
 @dataclass
@@ -281,6 +282,10 @@ class Result:
     # 最後看到的頁面文字。做完之後使用者常會追問「那個 XX 有什麼特點」，
     # 沒有這個的話她會說「我還沒看到」—— 明明剛剛才看完。
     page_text: str = ""
+    # 進度清單（模型一開始擬的）與做到第幾項。任務結束後畫面要留著清單，
+    # 不能只剩一句「做完了」—— 使用者想看的是「它到底幫我做了哪幾件事」。
+    plan: list[str] = field(default_factory=list)
+    plan_at: int = 0
 
     @property
     def finished(self) -> bool:
@@ -307,6 +312,11 @@ class Session:
         self.task = task
         self.search_hint = ""       # 模型給的搜尋關鍵字（沒給就從 task 推）
         self.steps: list[Step] = []
+        # 模型擬的進度清單（顯示給使用者看的），以及現在做到第幾項。
+        # 多步驟任務中間會沉默好幾十秒，只有「第 N 步」的話使用者不知道還剩多少；
+        # 攤開清單之後，等待就從「是不是當機了」變成「還剩兩項」。
+        self.plan: list[str] = []
+        self.plan_at: int = 0
         self.started = time.time()
         self.touched = time.time()
         self._pw = None
@@ -752,6 +762,8 @@ class Session:
             "url": self._page.url if self._page else "",
             "title": self.last_title,
             "steps": list(self.steps),
+            "plan": list(self.plan),
+            "plan_at": self.plan_at,
             "shot": self.last_shot,
             "running": self.running,
             "awaiting": self.awaiting,
@@ -954,7 +966,8 @@ class Session:
                 self._note("cancel", "使用者說不要送出，停手")
                 shot = await self._shot()
                 return Result(status="done", url=self._page.url, shot=shot,
-                              steps=self.steps, sensitive=self.sensitive, page_text=self.last_text,
+                              steps=self.steps,
+                              plan=list(self.plan), plan_at=self.plan_at, sensitive=self.sensitive, page_text=self.last_text,
                               summary="好，那我就沒有送出去，停在這裡了。")
             ok, detail = await self._do(act, elements)
             self._note(act.get("action", "?"), detail if ok else f"失敗：{detail}")
@@ -975,13 +988,40 @@ class Session:
             shot = await self._shot() if want else None
             if shot and len(self.shots) < config.BROWSER_MAX_KEPT_SHOTS:
                 self.shots[self.steps[-1].n] = shot
-            await on_step(self.steps[-1], shot)
+            # 清單一起帶過去：Step 只記得「我在第幾項」，清單本身在 session 裡，
+            # 顯示端沒有別的管道拿得到它。
+            await on_step(self.steps[-1], shot, list(self.plan))
         except Exception as e:  # noqa: BLE001
             logger.debug("回報單步進度失敗（忽略）：%s", e)
 
+    def _absorb_plan(self, act: dict) -> None:
+        """把模型這一步回的 plan / plan_at 收下來。
+
+        計畫是跟著**既有的那次決策**一起要的，不另外打一次模型
+        （這個專案的慣例：同一件事不要拆成好幾次呼叫）。
+        因此它隨時可能沒給、給壞的、或中途整份換掉，這裡全部要接得住：
+        清單只在「真的是一串字串」時才換，plan_at 夾在合理範圍內，
+        而且**只准往前**不准倒退 —— 進度條往回跳看起來就像壞掉了。
+        """
+        plan = act.get("plan")
+        if isinstance(plan, list):
+            items = [str(x).strip() for x in plan if str(x).strip()]
+            if items:
+                self.plan = items[:config.BROWSER_PLAN_MAX_ITEMS]
+                self.plan_at = min(self.plan_at, len(self.plan))
+
+        at = act.get("plan_at")
+        if at is not None and self.plan:
+            try:
+                at = int(at)
+            except (TypeError, ValueError):
+                return
+            self.plan_at = max(self.plan_at, min(max(at, 1), len(self.plan)))
+
     def _note(self, action: str, detail: str) -> None:
         self.steps.append(Step(len(self.steps) + 1, action, detail,
-                               self._page.url if self._page else ""))
+                               self._page.url if self._page else "",
+                               plan_at=self.plan_at))
         self._history.append(f"{len(self.steps)}. {detail}")
         logger.info("🖥️ 第 %d 步 │ %s │ %s", len(self.steps), action, detail)
 
@@ -1021,12 +1061,14 @@ class Session:
             if 0 < config.BROWSER_MAX_STEPS <= len(self.steps):
                 return Result(status="max_steps", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary="步驟用完了還沒做完，先把畫面拍給你看。")
             if time.time() - self.started > config.BROWSER_MAX_SECONDS:
                 mins = config.BROWSER_MAX_SECONDS // 60
                 return Result(status="max_steps", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary=(f"已經弄了 {mins} 分鐘還沒完成，先停下來把畫面拍給你看，"
                                        f"免得一直卡在這裡。"))
@@ -1039,6 +1081,7 @@ class Session:
                 # 使用者看一眼截圖就知道進行到哪了
                 return Result(status="error", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary=f"讀不到畫面內容：{str(e)[:120]}")
 
@@ -1059,25 +1102,31 @@ class Session:
             if not act:
                 return Result(status="error", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary="我看著這一頁但想不出下一步，先把畫面拍給你。")
+
+            self._absorb_plan(act)
 
             kind = act.get("action")
 
             if kind == "done":
                 return Result(status="done", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary=str(act.get("summary") or "做完了"))
             if kind == "blocked":
                 return Result(status="blocked", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary=str(act.get("summary") or act.get("reason") or "做不下去"))
             if kind == "ask":
                 self.awaiting = "input"
                 return Result(status="need_input", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               question=str(act.get("question") or act.get("summary")
                                            or "我需要一點資料才能繼續，可以給我嗎？"),
@@ -1095,6 +1144,7 @@ class Session:
                 return Result(
                     status="need_confirm", url=self._page.url,
                     shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                     question=f"我準備按「{el['label'] or '送出'}」了，這一步送出去就不能反悔，"
                              f"要我按下去嗎？",
@@ -1129,6 +1179,7 @@ class Session:
                 return Result(
                     status="blocked", url=self._page.url,
                     shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                     summary=(f"我一直點「{(el or {}).get('label', '同一個東西')}」但畫面都沒變，"
                              f"再點下去只是白費工，所以停下來。"
@@ -1148,6 +1199,7 @@ class Session:
                     s.detail.startswith("失敗") for s in self.steps[-3:]):
                 return Result(status="error", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
+                    plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary="連續幾步都做不動，先停下來把畫面拍給你看。")
 

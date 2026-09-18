@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import os
 import logging
@@ -35,9 +36,11 @@ import audio_sink
 import attachments
 import browser
 import config
+import guild_config as gconf
 import llm_client
 import agent
 import memory
+import moderation
 import reactions
 import reaction_memory
 import reminders
@@ -45,11 +48,13 @@ import focus_review
 import numpy as np
 
 import stats
+import tickets
 import webfetch
 import websearch
 from conversation import ConversationManager
 from voice_bridge import (bridge, OmniSink, AIAudioSource, MixedAudioSource,
                           recording_done)
+import review as review_module
 from review import ReviewManager, detect_form, parse_form, ai_review, ai_followup_review, approve_member
 
 # ── 日誌設定 ───────────────────────────────────────────
@@ -111,6 +116,16 @@ async def on_ready():
     global _persistent_views_registered
     if not _persistent_views_registered:
         bot.add_view(focus_review.FocusReviewView())
+        # 客服單的兩個 View 都會活在很舊的訊息上（公告面板、管理員通知），
+        # 不在這裡註冊的話重啟之後那些按鈕就全部按不動了
+        bot.add_view(ticket_panel_view())
+        bot.add_view(tickets.StaffView())
+        # 舉發：私訊裡那顆「✍️ 回覆」和管理頻道的裁決按鈕都活在舊訊息上，
+        # 不註冊的話重啟之後當事人按了沒反應 —— 而他可能正要講他那一邊的說法
+        bot.add_view(moderation.AnswerView())
+        bot.add_view(moderation.CaseView())
+        moderation.on_answer(_case_answer_arrived)
+        moderation.on_uphold(_case_upheld)
         _persistent_views_registered = True
     logger.info("   已連接 %d 個伺服器", len(bot.guilds))
     logger.info("   觸發關鍵字: %s", ", ".join(config.TRIGGER_KEYWORDS))
@@ -154,6 +169,20 @@ async def on_ready():
         config.DISCORD_CLIENT_ID = str(bot.user.id)
     await sync_commands_keep_entry_point()
 
+    # 擁有者是誰：沒設定就直接問 Discord（應用程式的擁有者）
+    if not config.OWNER_ID:
+        try:
+            app = await bot.application_info()
+            config.OWNER_ID = (app.team.owner_id if app.team else app.owner.id) or 0
+            logger.info("   👑 擁有者：%s（%d）",
+                        getattr(app.owner, "display_name", "?"), config.OWNER_ID)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("查不到擁有者（/guilds 指令會不能用）：%s", e)
+
+    await _bootstrap_guild_settings()
+
+    bot.loop.create_task(_resume_stranded_tickets())
+
     activity.register("resume", _activity_resume)
     activity.register("start_task", _activity_start_task)
     activity.register("sound", set_browser_sound)
@@ -189,14 +218,17 @@ async def _activity_resume(user_id: int, **kw) -> None:
     delegate = s.delegate_id if s else None
     cid = _last_channel_of.get(owner)
     dest = bot.get_channel(cid) if cid else None
-    try:
-        result = await browser.resume(user_id, **kw)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Activity 接續任務失敗：%s", e)
+    if dest is None:
+        # 沒有頻道可以回報就只能悶著跑，至少不要因此不接續
+        try:
+            await browser.resume(user_id, **kw)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Activity 接續任務失敗：%s", e)
         return
-    if dest is not None:
-        await deliver_browse(dest, owner, result, task=task, delegate_id=delegate)
-        await send_browse_video(dest, owner, result)
+
+    result = await resume_browse(dest, owner, task=task, delegate_id=delegate,
+                                 actor_id=user_id, **kw)
+    await send_browse_video(dest, owner, result)
 
 
 async def _activity_start_task(user_id: int, task: str) -> None:
@@ -276,6 +308,19 @@ async def on_message(message: discord.Message):
     if message.author == bot.user or message.author.bot:
         return
 
+    # 私訊裡在回某件舉發的說法 → 收下來，不要當成閒聊
+    if config.MOD_ENABLED and isinstance(message.channel, discord.DMChannel):
+        try:
+            if await handle_case_dm(message):
+                return
+        except Exception as e:  # noqa: BLE001
+            logger.warning("收舉發說法失敗：%s", e)
+
+    # 不在白名單的伺服器一律不理（on_guild_join 通常已經讓她退出了，
+    # 這裡是第二道 —— 白名單是在她已經待著的時候才被撤銷的話，要立刻停止回應）
+    if not gconf.is_allowed(getattr(message.guild, "id", None)):
+        return
+
     # 重點關注必須早於指令與任何 AI 處理；名單成員的指令也要先經人工審核。
     if await focus_review.intercept(message, bot):
         return
@@ -293,6 +338,36 @@ async def on_message(message: discord.Message):
             await reminders.note_activity(message.author.id)
         except Exception as e:  # noqa: BLE001
             logger.debug("記錄活躍時段失敗（忽略）：%s", e)
+
+    # 記一下他在哪個頻道講話 —— 之後開客服單時要靠這個跨頻道找出「他在說哪一則」
+    if gconf.get(message.guild.id if message.guild else None, "TICKET_ENABLED") \
+            and message.guild is not None:
+        tickets.note_channel(message.author.id, message.channel.id)
+
+    # 在客服單的討論串裡講話 → 接回那張單，而不是走一般聊天。
+    #
+    # 不接的話奈奈會用閒聊的口吻回他，而且這些話不會進到單的紀錄裡 ——
+    # 事後管理員翻這張單會看到一段斷掉的對話。
+    if gconf.get(getattr(message.guild, "id", None), "TICKET_ENABLED") \
+            and isinstance(message.channel, discord.Thread):
+        try:
+            if await handle_ticket_thread(message):
+                return
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🎫 討論串回覆失敗：%s", e)
+
+    # 把訊息「轉發」給奈奈 → 直接拿那一則開單。
+    #
+    # 這條路比 /ticket open 準：轉發帶著原訊息的 reference，不用猜是哪一則。
+    # 放在這裡（回覆流程之前）是因為轉發過來的訊息通常沒有文字，
+    # 走一般對話流程她只會說「我看不懂你想說什麼」。
+    if gconf.get(getattr(message.guild, "id", None), "TICKET_ENABLED") \
+            and tickets.forwarded_from(message) is not None:
+        try:
+            if await handle_forwarded_report(message):
+                return
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🎫 轉發開單失敗：%s", e)
 
     # 「以後不要用 😅 這個表情」這種話要真的被記下來。
     #
@@ -314,7 +389,8 @@ async def on_message(message: discord.Message):
     replied = await resolve_reference(message)
     is_reply_to_bot = bool(replied and replied.author == bot.user)
     is_dm = isinstance(message.channel, discord.DMChannel)
-    is_fixed_channel = config.FIXED_REPLY_CHANNEL_ID and message.channel.id == config.FIXED_REPLY_CHANNEL_ID
+    _fixed_id = gconf.get(getattr(message.guild, "id", None), "FIXED_REPLY_CHANNEL_ID")
+    is_fixed_channel = bool(_fixed_id and message.channel.id == _fixed_id)
     # 私人聊天室：裡面每一句她都會回，不用 @
     is_private_room = message.channel.id in config.PRIVATE_ROOMS
 
@@ -437,12 +513,14 @@ async def handle_review(message: discord.Message) -> bool:
     2. 追蹤待確認用戶的後續訊息
     """
     user_id = message.author.id
+    gid = getattr(message.guild, "id", None)
+    review_channel_id = gconf.get(gid, "REVIEW_CHANNEL_ID")
 
     # ── 追蹤中的用戶回覆（在審核頻道內） ──
     if (
         review_manager.is_pending(user_id)
-        and config.REVIEW_CHANNEL_ID
-        and message.channel.id == config.REVIEW_CHANNEL_ID
+        and review_channel_id
+        and message.channel.id == review_channel_id
     ):
         pending = review_manager.get_pending(user_id)
         if pending and pending.follow_up_count < pending.max_follow_ups:
@@ -459,7 +537,7 @@ async def handle_review(message: discord.Message) -> bool:
             )
 
             async with message.channel.typing():
-                result = await ai_followup_review(pending)
+                result = await ai_followup_review(pending, guild_id=gid)
 
             if result:
                 await process_review_result(
@@ -474,20 +552,20 @@ async def handle_review(message: discord.Message) -> bool:
 
     # ── 偵測新表單 ──
     if (
-        config.REVIEW_CHANNEL_ID
-        and message.channel.id == config.REVIEW_CHANNEL_ID
-        and detect_form(message.content)
+        review_channel_id
+        and message.channel.id == review_channel_id
+        and detect_form(message.content, gid)
     ):
         logger.info(
             "📋 偵測到審核表單 │ %s",
             message.author.display_name,
         )
 
-        parsed = parse_form(message.content)
+        parsed = parse_form(message.content, gid)
         logger.info("   解析欄位: %s", list(parsed.keys()))
 
         async with message.channel.typing():
-            result = await ai_review(message.content)
+            result = await ai_review(message.content, guild_id=gid)
 
         if result:
             # 建立追蹤記錄（即使通過也先記錄）
@@ -589,8 +667,9 @@ async def process_review_result(
         embed.set_footer(text=f"— {config.BOT_NAME}")
         await message.reply(embed=embed, mention_author=False)
         # 如果有警告頻道，通知管理員
-        if config.ALERT_CHANNEL_ID:
-            alert_ch = bot.get_channel(config.ALERT_CHANNEL_ID)
+        alert_id = gconf.get(getattr(message.guild, "id", None), "ALERT_CHANNEL_ID")
+        if alert_id:
+            alert_ch = bot.get_channel(alert_id)
             if alert_ch:
                 embed = discord.Embed(
                     title="📋 需要人工審核",
@@ -1242,6 +1321,7 @@ async def handle_direct_conversation(
             user_message=payload,
             conversation_history=session.history[:-1],
             memory_context=extra_prompt,
+            guild_id=getattr(message.guild, "id", None),
         )
 
         # 圖片送失敗（例如 webp 這種 stb_image 不吃的格式）→ 退成純文字再試一次
@@ -1253,6 +1333,7 @@ async def handle_direct_conversation(
                 user_message=fallback,
                 conversation_history=session.history[:-1],
                 memory_context=extra_prompt,
+                guild_id=getattr(message.guild, "id", None),
             )
 
     await progress.clear()
@@ -1365,6 +1446,7 @@ async def handle_emotion_detection(message: discord.Message):
     async with message.channel.typing():
         response = await llm_client.generate_support_response(
             user_message=f"[{user_name}] 說：{content}\n\n{emotion_context}",
+            guild_id=getattr(message.guild, "id", None),
         )
 
     response = strip_echo(response, content)
@@ -1388,14 +1470,15 @@ async def send_danger_alert(
     intensity: int,
     reason: str,
 ):
-    """發送危險訊息警告到指定頻道"""
-    if not config.ALERT_CHANNEL_ID:
-        logger.warning("⚠️ 偵測到危險訊息但未設定 ALERT_CHANNEL_ID")
+    """發送危險訊息警告到**這個伺服器自己的**警告頻道"""
+    alert_id = gconf.get(getattr(message.guild, "id", None), "ALERT_CHANNEL_ID")
+    if not alert_id:
+        logger.warning("⚠️ 偵測到危險訊息但這個伺服器沒設警告頻道")
         return
 
-    alert_channel = bot.get_channel(config.ALERT_CHANNEL_ID)
+    alert_channel = bot.get_channel(alert_id)
     if not alert_channel:
-        logger.error("❌ 找不到警告頻道 ID: %d", config.ALERT_CHANNEL_ID)
+        logger.error("❌ 找不到警告頻道 ID: %d", alert_id)
         return
     stats.bump(stats.ALERTS)
 
@@ -1481,6 +1564,7 @@ async def slash_chat(
     response = await llm_client.generate_support_response(
         user_message=message,
         conversation_history=session.history[:-1],
+        guild_id=ctx.guild_id,
     )
 
     if response:
@@ -1660,6 +1744,614 @@ async def slash_checkin_status(
 # 私人聊天室
 # ═══════════════════════════════════════════════════════
 
+# ── AI 客服單 🎫 ────────────────────────────────────────
+# 設計與硬規則見 tickets.py 的開頭說明。這裡只負責「把 Discord 的入口接上去」。
+
+ticket_group = bot.create_group("ticket", "找奈奈處理事情 🎫")
+
+
+async def _resume_stranded_tickets() -> None:
+    """接回「開了單卻沒有下文」的單（多半是中途重啟）。
+
+    單在跑到一半程序沒了的話，它會永遠停在「🟢 處理中」：開單的人以為還在跑，
+    管理員那邊也沒有通知（通知是判斷完才發的），沒有任何人會再碰它。
+    實測單 #12 就是這樣，最後是使用者自己來問「為啥沒有討論串」。
+
+    做法是把那一輪重跑一次，並且**先開討論串**，讓他有地方看得到進度。
+    重跑是安全的：判斷那一輪還沒寫進任何動作，硬規則（次數上限、時效）照樣會擋。
+    """
+    try:
+        rows = tickets.stranded(min_age_seconds=120)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("🎫 掃殘單失敗（忽略）：%s", e)
+        return
+    if not rows:
+        return
+
+    logger.info("🎫 有 %d 張單在重啟時斷掉了，接回來處理", len(rows))
+    for ticket in rows:
+        try:
+            channel = bot.get_channel(ticket.channel_id) if ticket.channel_id else None
+            guild = bot.get_guild(ticket.guild_id) if ticket.guild_id else None
+            reporter = (guild.get_member(ticket.user_id) if guild else None) \
+                or bot.get_user(ticket.user_id)
+            if reporter is None:
+                continue
+
+            target = None
+            if ticket.target_message_id and channel is not None:
+                with contextlib.suppress(discord.HTTPException):
+                    target = await channel.fetch_message(ticket.target_message_id)
+
+            # 找一個能回話的地方。原本的回覆是 ephemeral 的，早就沒了，
+            # 所以一律開（或接回）討論串；連串都開不成就私訊他。
+            thread = bot.get_channel(ticket.thread_id) if ticket.thread_id else None
+            if thread is None and isinstance(channel, discord.TextChannel):
+                thread = await tickets.open_thread(
+                    ticket, parent=channel, opener=reporter)
+            if thread is not None:
+                await thread.send(
+                    "抱歉，我剛剛重新啟動，這張單卡在半路了 🙏 我現在接著看。")
+                respond = thread.send
+            else:
+                dm = await reporter.create_dm()
+                respond = dm.send
+
+            await _run_ticket(ticket, reporter=reporter, target=target,
+                              respond=respond)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🎫 #%d 接不回來：%s", ticket.id, e)
+
+
+async def _bootstrap_guild_settings() -> None:
+    """把「目前的狀態」搬成每個伺服器自己的設定，並建立白名單。
+
+    這支只在**升級到多伺服器版本的第一次啟動**做事，之後就什麼都不做。
+
+    為什麼需要：舊版的頻道、角色、開關都是一份全域值，直接改成「每個伺服器自己設」
+    的話，原本設好的東西會一夜之間全部變成未設定 —— 審核不動、警告不發、客服單
+    找不到管理頻道。所以先把每個舊設定**認回它本來屬於的那個伺服器**：
+    頻道 id 查得到就是那個伺服器的，角色 id 也一樣。
+
+    白名單同理：把**現在已經在的伺服器**全部加進去，這條規則上線不會把她從任何
+    地方踢出去；之後新加入的才要擁有者點頭。
+    """
+    if gconf.get(0, "__bootstrapped__"):
+        return
+
+    by_guild: dict[int, dict] = {}
+
+    def _claim(key: str, value, guild_id: int | None) -> None:
+        if value and guild_id:
+            by_guild.setdefault(guild_id, {})[key] = value
+
+    for key in ("ALERT_CHANNEL_ID", "REVIEW_CHANNEL_ID", "TICKET_STAFF_CHANNEL_ID",
+                "FOCUS_REVIEW_CHANNEL_ID", "FIXED_REPLY_CHANNEL_ID"):
+        cid = getattr(config, key, None)
+        ch = bot.get_channel(cid) if cid else None
+        _claim(key, cid, getattr(getattr(ch, "guild", None), "id", None))
+
+    for key in ("REVIEW_ADD_ROLE_ID", "REVIEW_REMOVE_ROLE_ID"):
+        rid = getattr(config, key, None)
+        if not rid:
+            continue
+        for g in bot.guilds:
+            if g.get_role(rid):
+                _claim(key, rid, g.id)
+                break
+
+    # 受保護頻道可能分散在不同伺服器，逐一認
+    for cid in getattr(config, "TICKET_PROTECTED_CHANNELS", ()) or ():
+        ch = bot.get_channel(cid)
+        gid = getattr(getattr(ch, "guild", None), "id", None)
+        if gid:
+            by_guild.setdefault(gid, {}).setdefault("TICKET_PROTECTED_CHANNELS", []).append(cid)
+
+    # 只有明確設過（非預設）的開關才搬，不然會把預設值寫死成自訂值
+    for gid, values in by_guild.items():
+        for key, value in values.items():
+            if not gconf.is_set(gid, key):
+                gconf.set(gid, key, value)
+        logger.info("🏠 舊設定已歸戶到 %s：%s",
+                    (bot.get_guild(gid) or gid), "、".join(values))
+
+    for g in bot.guilds:
+        gconf.allow_guild(g.id)
+    logger.info("🏠 白名單建立：目前的 %d 個伺服器全部保留", len(bot.guilds))
+
+    gconf.set(0, "__bootstrapped__", True)
+
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    """有人把她加進新的伺服器。
+
+    她有刪訊息、禁言、讀聊天紀錄的權限，所以**不是誰都能把她拉走用**。
+    邀請她的人是擁有者才留下，否則直接退出 —— 留在裡面「但不回應」更糟，
+    那個伺服器的人會以為她壞了，而且權限還掛在那邊。
+    """
+    inviter = None
+    try:
+        async for entry in guild.audit_logs(limit=5,
+                                            action=discord.AuditLogAction.bot_add):
+            if entry.target and entry.target.id == bot.user.id:
+                inviter = entry.user
+                break
+    except discord.HTTPException:
+        pass        # 沒有查看稽核紀錄的權限就查不到，下面照樣擋
+
+    if config.OWNER_ID and inviter and inviter.id == config.OWNER_ID:
+        gconf.allow_guild(guild.id, by=inviter.id)
+        logger.info("🏠 加入新伺服器 %s（%d），邀請人是擁有者，已允許",
+                    guild.name, guild.id)
+        return
+
+    if gconf.is_allowed(guild.id):
+        logger.info("🏠 加入新伺服器 %s（%d），已在白名單內", guild.name, guild.id)
+        return
+
+    logger.warning("🚪 離開 %s（%d）—— 邀請人 %s 不是擁有者",
+                   guild.name, guild.id,
+                   getattr(inviter, "display_name", "（查不到）"))
+    with contextlib.suppress(discord.HTTPException):
+        owner = guild.owner or (await guild.fetch_owner())
+        await owner.send(
+            f"抱歉，{config.BOT_NAME} 只在她的擁有者邀請的伺服器裡服務 🌸\n"
+            "想使用的話，請直接聯絡她的擁有者。")
+    await guild.leave()
+
+
+async def _run_ticket(ticket: tickets.Ticket, *, reporter, target, respond,
+                      thread_parent: discord.TextChannel | None = None) -> None:
+    """跑一張單並把結果回給開單的人。
+
+    整支包 try：客服單壞掉也不能讓開單的人卡在那裡沒有回應 —— 他是來求助的。
+
+    **討論串不等模型。** 本機模型一次只跑一個請求，前面排了一則長訊息就可能等上
+    好幾分鐘；原本的寫法是「判斷完 → 開串 → 回話」，於是那幾分鐘裡開單的人只看得到
+    一個「🟢 處理中」，沒有地方講話，也不知道是不是壞了（實測單 #12 卡了兩分鐘，
+    最後是被重啟打斷，那張單就這樣沒了下文）。改成等 TICKET_THINK_GRACE 秒還沒結果
+    就先把串開起來，判斷回來再送進串裡。
+    """
+    task = asyncio.create_task(
+        tickets.handle(ticket, bot=bot, reporter=reporter, target=target))
+    thread: discord.Thread | None = None
+    early = False           # 串是「等太久」先開的，後面就不要再開一次
+
+    async def _fail(note: str) -> None:
+        tickets.set_status(ticket.id, tickets.WAITING)
+        msg = "我這邊出了點狀況，已經把這件事留下來請管理員看 🙏"
+        if thread is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await thread.send(msg)
+        else:
+            await respond(msg)
+        logger.warning("🎫 #%d 處理失敗：%s", ticket.id, note)
+
+    try:
+        # shield：逾時的是這次等待，不是那個判斷 —— 它還在跑，等下要接它的結果
+        outcome = await asyncio.wait_for(
+            asyncio.shield(task), config.TICKET_THINK_GRACE)
+    except asyncio.TimeoutError:
+        if thread_parent is not None and \
+                gconf.get(ticket.guild_id, "TICKET_THREAD_MODE") != "off":
+            thread = await tickets.open_thread(
+                ticket, parent=thread_parent, opener=reporter)
+        if thread is not None:
+            early = True
+            logger.info("🎫 #%d 想太久，先開討論串 %d", ticket.id, thread.id)
+            await respond(f"我開了一個只有你和管理員看得到的地方，"
+                          f"後續在那邊談 → {thread.mention}")
+            with contextlib.suppress(discord.HTTPException):
+                await thread.send("我正在看你說的事情，看完馬上回你 🌸")
+        try:
+            outcome = await asyncio.wait_for(task, config.TICKET_DECIDE_TIMEOUT)
+        except asyncio.TimeoutError:
+            task.cancel()
+            await _fail("判斷超時")
+            return
+        except Exception as e:  # noqa: BLE001
+            await _fail(str(e))
+            return
+    except Exception as e:  # noqa: BLE001
+        await _fail(str(e))
+        return
+
+    text = outcome.decision.reply
+
+    # 只講「做了什麼」，不講判斷細節 —— 那些是給管理員看的
+    if outcome.deleted:
+        text += "\n\n-# 我已經把那則訊息移除了。如果判斷有誤，管理員可以還原。"
+    elif outcome.timed_out:
+        text += f"\n\n-# 我讓對方先冷靜 {outcome.timed_out} 分鐘。"
+    elif outcome.notified_staff:
+        text += "\n\n-# 我已經把這件事轉給管理員了。"
+
+    # 他在檢舉，但我不知道是哪一則 —— 直接教他怎麼指，不要只說「已轉交」。
+    # 截圖沒用（我刪不了圖片裡的訊息），要能處理得看得到原訊息。
+    if outcome.needs_target:
+        text += ("\n\n**要我直接處理那則訊息的話，讓我看到它：**\n"
+                 "• 右鍵（手機長按）那則訊息 → 應用程式 → 「回報這則訊息」\n"
+                 "• 或把那則訊息**轉發**給我\n"
+                 "-# 貼截圖沒辦法喔 —— 我刪不了圖片裡的訊息。")
+
+    # 還要繼續談的話開一個私密討論串，讓當事人和管理員可以來回。
+    # ephemeral 的回覆關掉就找不回來了，不適合拿來談後續。
+    if thread is None and thread_parent is not None and tickets.wants_thread(ticket, outcome):
+        thread = await tickets.open_thread(ticket, parent=thread_parent, opener=reporter)
+
+    if thread is not None:
+        try:
+            await thread.send(embed=tickets.thread_intro(ticket, outcome))
+            await thread.send(text)
+        except discord.HTTPException as e:
+            logger.debug("🎫 #%d 發討論串開場失敗（忽略）：%s", ticket.id, e)
+        if not early:        # 先開的那次已經給過連結了，不要再洗一次版
+            await respond(f"我開了一個只有你和管理員看得到的地方，"
+                          f"後續在那邊談 → {thread.mention}")
+        return
+
+    await respond(text)
+
+
+async def handle_ticket_thread(message: discord.Message) -> bool:
+    """客服單討論串裡的後續對話。
+
+    管理員在串裡講話時**奈奈不插嘴** —— 那時候是人在跟當事人談，
+    機器人再回一句只會打斷。但還是會把內容記進單裡，紀錄要完整。
+    """
+    ticket = tickets.by_thread(message.channel.id)
+    if ticket is None:
+        return False
+
+    # 在討論串裡「轉發」一則訊息 → 那就是他要指的那一則，綁上去再重跑判斷。
+    #
+    # 這條一定要在這裡處理：奈奈在找不到目標時會回「把那則訊息轉發給我」，
+    # 而使用者最自然的動作就是**在這個討論串裡**轉發。但討論串的處理排在
+    # 轉發偵測之前，不特別接的話那則轉發會被當成普通留言吃掉 ——
+    # 她要人做的事，她自己接不住（實測單 #8 就是這樣）。
+    forwarded = await tickets.resolve_forward(bot, message)
+    if forwarded is not None:
+        if forwarded.author.id == ticket.user_id:
+            await message.reply("那是你自己的訊息喔 🌸", mention_author=False)
+            return True
+
+        await _attach_target(ticket, forwarded)
+        tickets.add_message(ticket.id, "user", message.author.display_name,
+                            f"（轉發了 {forwarded.author.display_name} 的訊息）")
+        logger.info("🎫 #%d 從討論串的轉發綁定目標訊息 %d（作者 %s）",
+                    ticket.id, forwarded.id, forwarded.author.display_name)
+
+        fresh = tickets.get(ticket.id) or ticket
+        async with message.channel.typing():
+            await _run_ticket(
+                fresh, reporter=message.author, target=forwarded,
+                respond=lambda t: message.reply(t, mention_author=False))
+        return True
+
+    perms = getattr(message.author, "guild_permissions", None)
+    is_staff = bool(perms and (perms.manage_messages or perms.manage_guild))
+    role = "staff" if is_staff else "user"
+
+    tickets.add_message(ticket.id, role, message.author.display_name,
+                        message.content or "（附件）")
+
+    if is_staff and message.author.id != ticket.user_id:
+        return True      # 管理員接手了，奈奈安靜
+
+    if ticket.status in (tickets.RESOLVED, tickets.CLOSED):
+        await message.reply(
+            "這張單已經結案了。還有事的話用 `/ticket open` 再開一張就好 🌸",
+            mention_author=False)
+        return True
+
+    target = None
+    if ticket.target_message_id and ticket.channel_id:
+        channel = bot.get_channel(ticket.channel_id)
+        if channel is not None:
+            try:
+                target = await channel.fetch_message(ticket.target_message_id)
+            except discord.HTTPException:
+                target = None
+
+    async with message.channel.typing():
+        await _run_ticket(
+            ticket, reporter=message.author, target=target,
+            respond=lambda t: message.reply(t, mention_author=False))
+    return True
+
+
+async def handle_forwarded_report(message: discord.Message) -> bool:
+    """有人把某則訊息轉發給奈奈 —— 當成檢舉來處理。
+
+    轉發的好處是「是哪一則」完全確定（reference 指得清清楚楚），不需要猜，
+    所以這條路不用再叫他確認一次。但**還是要問他發生什麼事**：
+    只有原文沒有前因後果的話，AI 判不準，而判不準的代價是誤刪別人的發言。
+    """
+    original = await tickets.resolve_forward(bot, message)
+
+    if original is None:
+        await message.reply(
+            "我看到你轉了一則訊息過來，但抓不到原本那一則（可能已經被刪了，"
+            "或我看不到那個頻道）。你可以直接跟我說發生什麼事 🌸",
+            mention_author=False)
+        return True
+
+    if original.author.id == message.author.id:
+        await message.reply("那是你自己的訊息喔 —— 想刪的話直接刪就好 🌸",
+                            mention_author=False)
+        return True
+
+    note = (message.content or "").strip()
+
+    ticket = tickets.create(
+        user_id=message.author.id, user_name=message.author.display_name,
+        subject=note or "（轉發了一則訊息，還沒說明原因）",
+        guild_id=getattr(original.guild, "id", None),
+        channel_id=original.channel.id,
+        target_message_id=original.id,
+        target_user_id=original.author.id,
+        target_user_name=original.author.display_name,
+    )
+
+    # 沒說原因就先問，不要直接拿去判斷
+    if not note:
+        tickets.set_status(ticket.id, tickets.WAITING)
+        await message.reply(
+            f"收到了，這是 **{original.author.display_name}** 的訊息。\n"
+            f"可以跟我說一下發生什麼事嗎？（用 `/ticket open` 說明，或直接在這裡打給我）\n"
+            f"-# 我需要知道你覺得哪裡有問題才判斷得準 🌸",
+            mention_author=False)
+        return True
+
+    await _run_ticket(
+        ticket, reporter=message.author, target=original,
+        respond=lambda t: message.reply(t, mention_author=False),
+        thread_parent=original.channel)
+    return True
+
+
+async def _attach_target(ticket: tickets.Ticket, message: discord.Message) -> None:
+    """把一張已經開好的單綁到某則訊息上。"""
+    with tickets._connect() as c:
+        c.execute("UPDATE tickets SET target_message_id=?, target_user_id=?,"
+                  " target_user_name=?, channel_id=?, updated_at=? WHERE id=?",
+                  (message.id, message.author.id, message.author.display_name,
+                   message.channel.id, time.time(), ticket.id))
+
+
+async def _ticket_gate(user, detail: str, respond, *, guild_id: int | None = None) -> bool:
+    """建單之前的守門：被禁止開單的人擋掉，垃圾內容擋掉並記點。
+
+    回傳 True 代表可以繼續建單。
+
+    擋下來的時候**一定要回話**（見 tickets.looks_like_junk 的說明）——
+    沉默會讓真的有事的人以為機器人壞了。
+    """
+    until = tickets.banned_until(user.id)
+    if until:
+        await respond(
+            f"你目前被暫停開單，<t:{int(until)}:R>會自動恢復。\n"
+            "-# 真的有急事請直接找管理員 🙏")
+        return False
+
+    junk = tickets.looks_like_junk(detail, user_id=user.id, guild_id=guild_id)
+    if not junk.is_junk:
+        return True
+
+    # 空白、只有符號這種多半是手滑，不記點；重複洗單才記
+    countable = junk.log not in ("空白", "只有符號")
+    if countable:
+        n, banned = tickets.add_strike(user.id, junk.log)
+        logger.info("🎫 垃圾單擋下 │ %s（%d）│ %s │ 累計 %d 次",
+                    user.display_name, user.id, junk.log, n)
+        await respond(junk.reply + "\n\n" + tickets.abuse_notice(n, banned))
+    else:
+        await respond(junk.reply)
+    return False
+
+
+async def _open_general_ticket(*, user, guild, channel, detail: str, respond, followup) -> None:
+    """開一張「一般問題」的單，並在描述指向某則訊息時請他確認是哪一則。
+
+    /ticket open 和公告面板的按鈕共用這一段 —— 兩個入口的行為必須一致，
+    不然使用者從不同地方進來會得到不一樣的結果。
+    """
+    if not await _ticket_gate(user, detail, respond,
+                              guild_id=getattr(guild, "id", None)):
+        return
+
+    ticket = tickets.create(
+        user_id=user.id, user_name=user.display_name, subject=detail,
+        guild_id=getattr(guild, "id", None),
+        channel_id=getattr(channel, "id", None),
+    )
+
+    # 他有提到某個人（或描述得夠具體）→ 先幫他找出是哪一則，讓他確認。
+    #
+    # **一定要他點頭才綁定**：找候選是靠 @ 和關鍵字比對，會猜錯；猜錯的話後面
+    # 整條處置鏈（包含刪除）就會打到無辜的人身上。「要動哪一則」得留在人手上。
+    candidates = []
+    if guild is not None:
+        try:
+            candidates = await tickets.find_candidates(
+                detail, channel=channel, reporter_id=user.id, bot_id=bot.user.id,
+                guild=guild, reporter=guild.get_member(user.id) if guild else None)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("🎫 找候選訊息失敗（忽略）：%s", e)
+
+    if not candidates:
+        await _run_ticket(ticket, reporter=user, target=None, respond=respond,
+                          thread_parent=channel)
+        return
+
+    async def picked(interaction: discord.Interaction,
+                     message: discord.Message | None) -> None:
+        if message is None:
+            await interaction.followup.send("好，那我就當成一般的問題來看 🌸",
+                                            ephemeral=True)
+            fresh = tickets.get(ticket.id) or ticket
+            await _run_ticket(
+                fresh, reporter=user, target=None,
+                respond=lambda t: interaction.followup.send(t, ephemeral=True),
+                thread_parent=channel)
+            return
+
+        await _attach_target(ticket, message)
+        tickets.add_message(ticket.id, "user", user.display_name,
+                            f"（指定了 {message.author.display_name} 的訊息）")
+        fresh = tickets.get(ticket.id) or ticket
+        await _run_ticket(
+            fresh, reporter=user, target=message,
+            respond=lambda t: interaction.followup.send(t, ephemeral=True),
+            thread_parent=channel)
+
+    await followup(
+        embed=tickets.candidates_embed(candidates),
+        view=tickets.ConfirmTargetView(ticket, candidates, on_pick=picked))
+
+
+async def _panel_open(interaction: discord.Interaction, detail: str) -> None:
+    """公告面板那顆按鈕按下去之後。"""
+    await interaction.response.defer(ephemeral=True)
+    await _open_general_ticket(
+        user=interaction.user, guild=interaction.guild, channel=interaction.channel,
+        detail=detail,
+        respond=lambda t: interaction.followup.send(t, ephemeral=True),
+        followup=lambda **kw: interaction.followup.send(ephemeral=True, **kw),
+    )
+
+
+def ticket_panel_view() -> tickets.PanelView:
+    """面板 View。註冊持久化與實際張貼都用這個，行為才會一致。"""
+    return tickets.PanelView(on_open=_panel_open)
+
+
+@ticket_group.command(name="panel",
+                      description="在頻道貼一則帶「開單」按鈕的公告（管理員）🎫")
+@discord.default_permissions(manage_guild=True)
+@discord.option("channel", type=discord.TextChannel, required=False,
+                description="要貼在哪個頻道（不填就是現在這個）")
+async def ticket_panel(ctx: discord.ApplicationContext,
+                       channel: discord.TextChannel = None):
+    perms = getattr(ctx.author, "guild_permissions", None)
+    if not (perms and perms.manage_guild):
+        await ctx.respond("這個要有「管理伺服器」權限才能用。", ephemeral=True)
+        return
+
+    target = channel or ctx.channel
+    me = ctx.guild.me if ctx.guild else None
+    if me is not None and not target.permissions_for(me).send_messages:
+        await ctx.respond(f"我在 {target.mention} 沒有發言權限，貼不上去。",
+                          ephemeral=True)
+        return
+
+    try:
+        sent = await target.send(embed=tickets.panel_embed(), view=ticket_panel_view())
+    except discord.HTTPException as e:
+        await ctx.respond(f"貼不上去：{e}", ephemeral=True)
+        return
+
+    logger.info("🎫 客服單面板已張貼 │ #%s │ 由 %s",
+                getattr(target, "name", target.id), ctx.author.display_name)
+    await ctx.respond(
+        f"貼好了 → {sent.jump_url}\n"
+        "-# 這顆按鈕重啟之後照樣能按，不用重貼。",
+        ephemeral=True)
+
+
+@ticket_group.command(name="open", description="開一張單，跟奈奈說你遇到的問題 🎫")
+@discord.option("內容", description="你想處理的事情（提到某人的話我會幫你找出是哪則訊息）")
+async def ticket_open(ctx: discord.ApplicationContext, 內容: str):
+    if not gconf.get(ctx.guild_id, "TICKET_ENABLED"):
+        await ctx.respond("客服單功能目前關閉。", ephemeral=True)
+        return
+
+    await ctx.defer(ephemeral=True)
+    await _open_general_ticket(
+        user=ctx.author, guild=ctx.guild, channel=ctx.channel, detail=內容,
+        respond=lambda t: ctx.followup.send(t, ephemeral=True),
+        followup=lambda **kw: ctx.followup.send(ephemeral=True, **kw),
+    )
+
+
+@ticket_group.command(name="list", description="看看我開過的單 🎫")
+async def ticket_list(ctx: discord.ApplicationContext):
+    # 和面板上的「📋 查看客服單」共用同一套顯示 —— 兩個入口長得不一樣只會讓人困惑
+    rows = tickets.open_for_all(ctx.author.id, ctx.guild_id)
+    await ctx.respond(
+        embed=tickets.list_embed(rows, as_staff=False, guild_id=ctx.guild_id),
+        ephemeral=True)
+
+
+@ticket_group.command(name="staff", description="最近的客服單（管理員）🎫")
+@discord.default_permissions(manage_messages=True)
+async def ticket_staff(ctx: discord.ApplicationContext):
+    perms = getattr(ctx.author, "guild_permissions", None)
+    if not (perms and (perms.manage_messages or perms.manage_guild)):
+        await ctx.respond("這個要有「管理訊息」權限才能看。", ephemeral=True)
+        return
+
+    rows = tickets.all_for_staff(ctx.guild_id)
+    await ctx.respond(
+        embed=tickets.list_embed(rows, as_staff=True, guild_id=ctx.guild_id),
+        ephemeral=True)
+
+
+class ReportModal(discord.ui.Modal):
+    """右鍵回報時填原因。
+
+    刻意要他打字說明：一來 AI 需要知道「他覺得哪裡有問題」才判斷得準，
+    二來多這一步能擋掉隨手亂檢舉。
+    """
+
+    def __init__(self, message: discord.Message) -> None:
+        super().__init__(title="回報這則訊息")
+        self.message = message
+        self.reason = discord.ui.InputText(
+            label="發生什麼事？",
+            placeholder="例如：他一直針對我講難聽的話，讓我很不舒服",
+            style=discord.InputTextStyle.long,
+            max_length=900,
+        )
+        self.add_item(self.reason)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+
+        if not await _ticket_gate(
+                interaction.user, self.reason.value or "",
+                lambda t: interaction.followup.send(t, ephemeral=True),
+                guild_id=interaction.guild_id):
+            return
+
+        ticket = tickets.create(
+            user_id=interaction.user.id,
+            user_name=interaction.user.display_name,
+            subject=self.reason.value or "（沒有填原因）",
+            guild_id=getattr(interaction.guild, "id", None),
+            channel_id=self.message.channel.id,
+            target_message_id=self.message.id,
+            target_user_id=self.message.author.id,
+            target_user_name=self.message.author.display_name,
+        )
+        await _run_ticket(
+            ticket, reporter=interaction.user, target=self.message,
+            respond=lambda t: interaction.followup.send(t, ephemeral=True),
+            thread_parent=interaction.channel)
+
+
+@bot.message_command(name="回報這則訊息")
+async def report_message(ctx: discord.ApplicationContext, message: discord.Message):
+    if not gconf.get(ctx.guild_id, "TICKET_ENABLED"):
+        await ctx.respond("客服單功能目前關閉。", ephemeral=True)
+        return
+    if message.author.id == ctx.author.id:
+        await ctx.respond("這是你自己的訊息 —— 想刪的話直接刪就好 🌸", ephemeral=True)
+        return
+    await ctx.send_modal(ReportModal(message))
+
+
 room_group = bot.create_group("room", "和奈奈的私人聊天室 🌸")
 
 
@@ -1788,6 +2480,7 @@ async def room_open(ctx: discord.ApplicationContext, topic: str = ""):
             reply = await llm_client.generate_support_response(
                 user_message=f"[{ctx.author.display_name}] 說：{topic}",
                 memory_context=await recall_memory(ctx.author.id, topic),
+                guild_id=ctx.guild_id,
             )
         reply = strip_echo(reply, topic)
         if reply:
@@ -1940,9 +2633,9 @@ class ConfirmBrowse(discord.ui.View):
                     f"-# 但**需要你給資料的時候還是會停下來問你**（身分證、生日這類我不會自己填）。")
             except discord.HTTPException:
                 pass
-        result = await browser.resume(self.user_id, confirmed=confirmed, always=always)
-        await deliver_browse(interaction.channel, self.user_id, result, task=self.task,
-                             delegate_id=self.delegate_id)
+        await resume_browse(interaction.channel, self.user_id, task=self.task,
+                            delegate_id=self.delegate_id,
+                            confirmed=confirmed, always=always)
 
     @discord.ui.button(label="確認送出", style=discord.ButtonStyle.danger, emoji="✅")
     async def yes(self, _button: discord.ui.Button, interaction: discord.Interaction):
@@ -1993,15 +2686,10 @@ class BrowseInputModal(discord.ui.Modal):
         await interaction.response.send_message(
             "收到了，我繼續弄 🔒（你剛剛打的東西沒有出現在頻道裡）", ephemeral=True)
 
-        try:
-            result = await browser.resume(interaction.user.id, confirmed=True,
-                                          extra=value)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("私密輸入接續失敗：%s", e)
-            result = browser.Result(status="error",
-                                    summary=f"中途出錯了：{str(e)[:150]}")
-        await deliver_browse(interaction.channel, self.owner_id, result,
-                             task=self.task, delegate_id=self.delegate_id)
+        await resume_browse(interaction.channel, self.owner_id, task=self.task,
+                            delegate_id=self.delegate_id,
+                            actor_id=interaction.user.id,
+                            confirmed=True, extra=value)
 
 
 class PrivateInput(discord.ui.View):
@@ -2085,6 +2773,47 @@ async def deliver_browse(dest, user_id: int, result: browser.Result, *, task: st
             pass
 
 
+def render_todo(items: list[str], at: int, *, done: bool = False,
+                failed: bool = False) -> str:
+    """把進度清單畫成 ntnu-gdg 助理那種待辦卡。
+
+    那邊的視覺語言（resources/js/components/ai/AgentTodoList.vue）是：
+    標題說整體狀態、右邊 `已完成/總數`、每一項前面一個狀態圖示 ——
+    ✅ 做完、🔄 正在做、⚪ 還沒開始、✖ 失敗後沒做到的。
+    這裡用 Discord 版的同一套，差別只在沒有動畫（Discord 沒有 CSS）。
+
+    為什麼要有：多步驟任務中間會沉默好幾十秒，只有「第 7 步」的話使用者不知道
+    還剩多少、也不知道它有沒有跑偏。攤開清單之後，等待就從「是不是當機了」
+    變成「還剩兩項」。
+
+    **任務結束後清單不刪掉**：使用者回頭想看的是「它到底幫我做了哪幾件事」，
+    留一句「做完了」等於什麼都沒留下。
+    """
+    if not items:
+        return ""
+
+    at = max(0, min(at, len(items)))
+    finished = len(items) if (done and not failed) else max(at - 1, 0)
+
+    head = "已中止" if failed else ("完成" if done else "進行中…")
+    lines = [f"**{head}**　`{finished}/{len(items)}`"]
+
+    for i, label in enumerate(items, 1):
+        if i <= finished:
+            icon = "✅"
+        elif failed:
+            icon = "✖"
+        elif i == at:
+            icon = "🔄"
+        else:
+            icon = "⚪"
+        text = label[:60]
+        # 做完的畫刪節號等於在說「這件事過去了」，跟那邊的淡化效果同一個意思
+        lines.append(f"{icon} {'~~' + text + '~~' if i <= finished else text}")
+
+    return "\n".join(lines)
+
+
 class BrowseProgress(discord.ui.View):
     """任務進度：**整個過程只用一則訊息**，用 ◀ ▶ 翻頁看每一步。
 
@@ -2102,6 +2831,9 @@ class BrowseProgress(discord.ui.View):
         self.pages: list[tuple[browser.Step, bytes | None]] = []
         self.cursor = -1          # -1 = 跟著最新一步跑
         self.done = False
+        self.failed = False
+        self.plan: list[str] = []
+        self.plan_at = 0
         self._last_live = 0.0     # 即時畫面的節流時間戳
 
     # ── 內部：組出目前那一頁 ──
@@ -2110,20 +2842,32 @@ class BrowseProgress(discord.ui.View):
         return len(self.pages) - 1 if self.cursor < 0 else min(
             self.cursor, len(self.pages) - 1)
 
+    def _todo(self) -> str:
+        return render_todo(self.plan, self.plan_at,
+                           done=self.done, failed=self.failed)
+
     def _render(self) -> tuple[str, discord.File | None]:
         if not self.pages:
+            todo = self._todo()
             return (f"<@{self.user_id}> 🖥️ 開始了…\n"
-                    f"-# 「{self.task[:110]}」｜想知道進度隨時問我「進度？」"), None
+                    + (todo + "\n" if todo else "")
+                    + f"-# 「{self.task[:110]}」｜想知道進度隨時問我「進度？」"), None
 
         i = self._at()
         step, shot = self.pages[i]
-        head = "✅ **做完了**" if self.done else "🖥️ **進行中**"
+        head = ("✖ **已中止**" if self.failed
+                else "✅ **做完了**" if self.done else "🖥️ **進行中**")
         pos = f"第 {step.n} 步" + (f"（共 {len(self.pages)} 步，看第 {i + 1} 頁）"
                                    if len(self.pages) > 1 else "")
         follow = "" if self.cursor < 0 else "　·　⏭ 回到最新"
+
+        # 清單放在最上面（正在做的那一項），下面才是這一步的細節與畫面 ——
+        # 跟 ntnu-gdg 一樣：先看到「整體到哪」，再看到「現在在幹嘛」。
+        todo = self._todo()
         body = (f"<@{self.user_id}> {head}　{pos}{follow}\n"
-                f"{_safe_links(step.detail[:250])}\n"
-                f"-# 「{self.task[:110]}」")
+                + (todo + "\n" if todo else "")
+                + f"-# {_safe_links(step.detail[:200])}\n"
+                + f"-# 「{self.task[:110]}」")
         f = (discord.File(io.BytesIO(shot), filename=f"step-{step.n}.png")
              if shot else None)
         return body, f
@@ -2169,8 +2913,13 @@ class BrowseProgress(discord.ui.View):
         except discord.HTTPException:
             self.msg = None
 
-    async def update(self, step: browser.Step, shot: bytes | None = None) -> None:
+    async def update(self, step: browser.Step, shot: bytes | None = None,
+                     plan: list[str] | None = None) -> None:
         """做完一步就更新那一則訊息（不發新訊息，所以不會洗頻）。"""
+        if plan:
+            self.plan = list(plan)
+        if step.plan_at:
+            self.plan_at = max(self.plan_at, step.plan_at)
         self.pages.append((step, shot))
         if len(self.pages) > config.BROWSER_MAX_KEPT_SHOTS:
             self.pages.pop(0)      # 太舊的丟掉，避免無限長
@@ -2194,9 +2943,17 @@ class BrowseProgress(discord.ui.View):
         self.pages[-1] = (step, shot)      # 把最後一頁的畫面換成最新的
         await self._paint()
 
-    async def finish(self) -> None:
-        """任務結束 —— 訊息留著當紀錄，按鈕還能翻。"""
+    async def finish(self, *, plan: list[str] | None = None,
+                     plan_at: int = 0, failed: bool = False) -> None:
+        """任務結束 —— 訊息留著當紀錄，按鈕還能翻，**清單也留著**。"""
         self.done = True
+        self.failed = failed
+        if plan:
+            self.plan = list(plan)
+        if plan_at:
+            self.plan_at = max(self.plan_at, plan_at)
+        if self.plan and not failed:
+            self.plan_at = len(self.plan)     # 做完了就整張打勾
         if self.pages:
             await self._paint()
         elif self.msg is not None:
@@ -2282,8 +3039,8 @@ async def run_browse_task(dest, user_id: int, task: str, url: str = "",
     try:
         private_here = isinstance(dest, discord.DMChannel) or (
             getattr(dest, "id", 0) in config.PRIVATE_ROOMS)
-        async def on_step(step, shot=None):
-            await prog.update(step, shot)
+        async def on_step(step, shot=None, plan=None):
+            await prog.update(step, shot, plan=plan)
             await narrate_step(dest, step)
 
         # 做完之後畫面會留著（見 browser._finish），所以錄影不是在任務結束時
@@ -2315,7 +3072,11 @@ async def run_browse_task(dest, user_id: int, task: str, url: str = "",
     except Exception as e:  # noqa: BLE001
         logger.warning("瀏覽任務失敗：%s", e)
         result = browser.Result(status="error", summary=f"中途出錯了：{str(e)[:150]}")
-    await prog.finish()
+    # blocked／error／max_steps 代表沒做完 —— 清單剩下的要標成中止，
+    # 不能全部打勾（那等於騙人說做完了）。need_confirm / need_input 是
+    # 「停下來等你回話」，不算失敗。
+    await prog.finish(plan=result.plan, plan_at=result.plan_at,
+                      failed=result.status in ("blocked", "error", "max_steps"))
     # 把「她停下來要問什麼」一起記下來 —— 只記 need_input 這個狀態的話，
     # 事後根本查不出她為什麼會在「看yt」這種任務上要人給資料。
     logger.info("🖥️ 瀏覽任務結束 │ user=%d │ %s%s%s%s", user_id, result.status,
@@ -2412,6 +3173,10 @@ async def send_browse_progress(message: discord.Message, snap: dict) -> None:
 
     embed = discord.Embed(title="🖥️ 目前進度", description=head, color=0xFFB7C5)
     embed.add_field(name="你交代的事", value=snap["task"][:1000] or "—", inline=False)
+    # 問「進度？」的人想知道的是「還剩多少」，清單比「做了 7 步」直觀得多
+    todo = render_todo(snap.get("plan") or [], snap.get("plan_at") or 0)
+    if todo:
+        embed.add_field(name="進度", value=todo[:1000], inline=False)
     if snap["steps"]:
         lines = [f"{s.n}. {_safe_links(s.detail)}" for s in snap["steps"][-6:]]
         embed.add_field(name="做過的步驟", value="\n".join(lines)[:1000], inline=False)
@@ -2433,6 +3198,42 @@ async def send_browse_progress(message: discord.Message, snap: dict) -> None:
         logger.warning("回報進度失敗：%s", e)
 
 
+async def resume_browse(dest, owner_id: int, *, task: str,
+                        delegate_id: int | None = None,
+                        actor_id: int | None = None, **kw):
+    """接續一個停住的任務，**並且照樣把進度清單畫出來**。
+
+    以前接續的那一段完全沒有進度顯示：使用者回答了驗證碼之後，畫面就停在
+    「我繼續弄」，接下來可能還要跑十步，中間什麼都看不到 —— 清單偏偏在這時候不見。
+    現在接續的那一段也開一個進度訊息，清單接著原本的進度往下走。
+    """
+    actor = actor_id if actor_id is not None else owner_id
+    prog = BrowseProgress(dest, owner_id, task)
+    # 接續之前先把清單接回來，不然新的進度訊息會從空白開始
+    session = browser.pending_for(actor) or browser.awaiting_input(actor)
+    if session is not None:
+        prog.plan = list(getattr(session, "plan", []) or [])
+        prog.plan_at = getattr(session, "plan_at", 0) or 0
+    await prog.start()
+
+    async def on_step(step, shot=None, plan=None):
+        await prog.update(step, shot, plan=plan)
+        await narrate_step(dest, step)
+
+    try:
+        result = await browser.resume(actor, on_step=on_step,
+                                      on_frame=prog.live, **kw)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("接續瀏覽任務失敗：%s", e)
+        result = browser.Result(status="error", summary=f"中途出錯了：{str(e)[:150]}")
+
+    await prog.finish(plan=result.plan, plan_at=result.plan_at,
+                      failed=result.status in ("blocked", "error", "max_steps"))
+    await deliver_browse(dest, owner_id, result, task=task,
+                         delegate_id=delegate_id)
+    return result
+
+
 async def continue_browse_task(message: discord.Message, answer: str):
     """有人補了資料 → 接續那個停住的瀏覽任務。
 
@@ -2443,13 +3244,9 @@ async def continue_browse_task(message: discord.Message, answer: str):
     task = s.task if s else ""
     owner_id = s.user_id if s else message.author.id
     delegate_id = s.delegate_id if s else None
-    try:
-        result = await browser.resume(message.author.id, confirmed=True, extra=answer)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("接續瀏覽任務失敗：%s", e)
-        result = browser.Result(status="error", summary=f"中途出錯了：{str(e)[:150]}")
-    await deliver_browse(message.channel, owner_id, result, task=task,
-                         delegate_id=delegate_id)
+    await resume_browse(message.channel, owner_id, task=task,
+                        delegate_id=delegate_id, actor_id=message.author.id,
+                        confirmed=True, extra=answer)
 
 
 @bot.slash_command(name="browse", description="請奈奈用瀏覽器幫你操作或查詢（例如掛號）🖥️")
@@ -2607,8 +3404,7 @@ focus_group = bot.create_group("focus", "重點關注用戶訊息審核 🔎")
 @discord.default_permissions(administrator=True)
 @discord.option("channel", type=discord.TextChannel, description="管理員接收審核卡片的頻道")
 async def focus_channel(ctx: discord.ApplicationContext, channel: discord.TextChannel):
-    config.FOCUS_REVIEW_CHANNEL_ID = channel.id
-    config.save_settings()
+    gconf.set(ctx.guild_id, "FOCUS_REVIEW_CHANNEL_ID", channel.id, by=ctx.author.id)
     await ctx.respond(f"✅ 重點關注審核頻道已設為 {channel.mention}。", ephemeral=True)
 
 
@@ -2616,7 +3412,7 @@ async def focus_channel(ctx: discord.ApplicationContext, channel: discord.TextCh
 @discord.default_permissions(administrator=True)
 @discord.option("member", type=discord.Member, description="所有發言都必須經過審核的成員")
 async def focus_add(ctx: discord.ApplicationContext, member: discord.Member):
-    if not config.FOCUS_REVIEW_CHANNEL_ID:
+    if not gconf.get(ctx.guild_id, "FOCUS_REVIEW_CHANNEL_ID"):
         await ctx.respond("請先用 `/focus channel` 設定審核頻道，再加入重點關注用戶。",
                           ephemeral=True)
         return
@@ -2678,14 +3474,729 @@ async def focus_pending(ctx: discord.ApplicationContext):
 @focus_group.command(name="panel", description="開啟重點關注管理控制台")
 @discord.default_permissions(administrator=True)
 async def focus_panel(ctx: discord.ApplicationContext):
-    await ctx.respond(embed=focus_review.control_embed(),
+    await ctx.respond(embed=focus_review.control_embed(ctx.guild_id),
                       view=focus_review.FocusControlView(), ephemeral=True)
 
 
 # ── 設定指令 ───────────────────────────────────────────
 
 
+# ── 自訂提示詞（每個伺服器一份）────────────────────────
+#
+# 用 Modal 而不是指令參數：角色設定動輒幾百字，塞進斜線指令的參數裡沒辦法換行、
+# 也看不到原本寫了什麼。Modal 可以**預先填好目前正在用的內容**，改哪一句改哪一句。
+
+_PROMPT_KINDS = {
+    "角色設定": ("PERSONA_PROMPT", "奈奈在這個伺服器的個性與說話方式"),
+    "入群審核規則": ("REVIEW_RULES", "審核入群表單時的判斷標準"),
+    "入群表單欄位": ("REVIEW_FORM_FIELDS", "一行一個欄位名稱"),
+}
+
+
+def _current_text(guild_id: int | None, key: str) -> str:
+    """目前實際生效的內容 —— 沒改過就是程式的預設值。
+
+    **一定要預填**：叫人在空白框裡重寫一份角色設定，等於逼他從零開始，
+    多半會漏掉原本寫得好好的東西。
+    """
+    if key == "REVIEW_FORM_FIELDS":
+        return "\n".join(gconf.form_fields(guild_id))
+    if key == "PERSONA_PROMPT":
+        return gconf.get(guild_id, key) or config.PERSONA_PROMPT
+    if key == "REVIEW_RULES":
+        return gconf.get(guild_id, key) or review_module.REVIEW_RULES
+    return str(gconf.get(guild_id, key) or "")
+
+
+class PromptModal(discord.ui.Modal):
+    """改提示詞的那個視窗。"""
+
+    def __init__(self, guild_id: int, key: str, label: str, current: str) -> None:
+        super().__init__(title=f"編輯：{label}"[:45])
+        self.guild_id = guild_id
+        self.key = key
+        self.label = label
+        self.add_item(discord.ui.InputText(
+            label=label[:45],
+            style=discord.InputTextStyle.long,
+            value=current[:4000],          # Discord 的上限
+            max_length=4000,
+            required=True,
+        ))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        text = (self.children[0].value or "").strip()
+        if not text:
+            await interaction.response.send_message("內容不能是空的。", ephemeral=True)
+            return
+
+        if self.key == "REVIEW_FORM_FIELDS":
+            fields = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if len(fields) < 3:
+                # detect_form 要對上 3 個欄位才算表單，少於 3 個永遠偵測不到
+                await interaction.response.send_message(
+                    "至少要 3 個欄位喔 —— 訊息裡對上 3 個才會被當成表單。",
+                    ephemeral=True)
+                return
+            gconf.set(self.guild_id, self.key, fields, by=interaction.user.id)
+            done = "、".join(fields)
+        else:
+            gconf.set(self.guild_id, self.key, text, by=interaction.user.id)
+            done = f"{len(text)} 字"
+
+        logger.info("⚙️ %s 更新了「%s」│ %s │ %s",
+                    interaction.user.display_name, self.label,
+                    interaction.guild.name if interaction.guild else "?", done)
+
+        note = ""
+        if self.key == "PERSONA_PROMPT":
+            note = ("\n-# 安全底線（不做診斷、自傷求助給專線、訊息格式）"
+                    "由程式固定接在後面，改不掉也不用自己寫。")
+        elif self.key == "REVIEW_RULES":
+            note = "\n-# 回覆格式（那段 JSON）由程式固定接上，不用自己寫。"
+
+        await interaction.response.send_message(
+            f"✅ 「{self.label}」已更新（{done}）。{note}", ephemeral=True)
+
+
+# ── 警告與舉發 ⚠️ ──────────────────────────────────────
+
+async def _case_answer_arrived(case_id: int) -> None:
+    """有人回了說法 → 更新卡片；收齊了就把狀態推到「等你裁決」。"""
+    case = moderation.get_case(case_id)
+    if case is None:
+        return
+    if case.status == moderation.ASKING and moderation.all_answered(case):
+        moderation.set_status(case_id, moderation.WAITING)
+    await moderation.refresh_case(bot, case_id)
+
+
+async def _case_upheld(case: moderation.Case,
+                       interaction: discord.Interaction) -> None:
+    """管理員按了「成立」→ 發警告，點數踩到門檻就**自動執行**處置。"""
+    guild = interaction.guild
+    member = guild.get_member(case.target_id) if guild else None
+
+    w = moderation.warn(
+        guild_id=case.guild_id, user_id=case.target_id,
+        user_name=case.target_name, reason=case.subject,
+        issued_by=interaction.user.id, case_id=case.id)
+    points = moderation.points_of(case.guild_id, case.target_id)
+
+    done = await moderation.enforce(guild, member, points=points,
+                                    case_id=case.id, reason=case.subject)
+
+    verdict = f"由 <@{interaction.user.id}> 判定成立，記 {w.points} 點（累計 {points} 點）"
+    if done.done:
+        mins = f" {done.minutes} 分鐘" if done.minutes else ""
+        verdict += f"\n→ 已自動{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}"
+    elif done.why and done.why != "還沒踩到門檻":
+        verdict += f"\n→ 該處置但沒做成：{done.why}"
+    moderation.set_status(case.id, moderation.UPHELD, verdict=verdict)
+
+    await moderation.refresh_case(bot, case.id)
+    await _tell_punished(guild, case.target_id, case.subject, points, done)
+    logger.info("🚩 #%d 成立 │ %s │ 累計 %d 點", case.id, case.target_name, points)
+
+
+async def _tell_punished(guild, user_id: int, reason: str, points: int,
+                         done: moderation.Enforced) -> None:
+    """告訴被處置的人發生什麼事、可以怎麼申訴。
+
+    不講的話他只會看到自己突然不能說話 —— 那是最容易讓人炸掉的做法。
+    """
+    user = bot.get_user(user_id)
+    if user is None:
+        return
+    lines = [f"關於先前反映的事，管理員判定成立了：{reason[:200]}",
+             f"你目前累計 **{points} 點**警告。"]
+    if done.done:
+        mins = f" {done.minutes} 分鐘" if done.minutes else ""
+        lines.append(
+            f"依這個伺服器設定的規則，已經自動"
+            f"**{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}**。")
+    lines.append("-# 覺得判斷有誤的話，可以直接跟管理員說，警告是可以撤銷的。")
+    try:
+        dm = user.dm_channel or await user.create_dm()
+        await dm.send("\n".join(lines))
+    except discord.HTTPException:
+        pass
+
+
+async def handle_case_dm(message: discord.Message) -> bool:
+    """私訊裡直接打字回覆某件舉發的說法。
+
+    按鈕開的框比較可靠，但很多人就是會直接打字 —— 那條路不接的話，
+    他以為自己講了，管理員卻永遠等不到（卡片上寫著「還在等他回覆」）。
+    """
+    if not isinstance(message.channel, discord.DMChannel):
+        return False
+    case = moderation.pending_answer_for(message.author.id)
+    if case is None:
+        return False
+    text = (message.content or "").strip()
+    if not text:
+        return False
+    if not moderation.record_answer(case.id, message.author.id, text):
+        return False
+
+    await message.reply("收到了，我會轉給管理員 🌸 謝謝你願意講。",
+                        mention_author=False)
+    logger.info("🚩 #%d 收到 %s 的說法（私訊，%d 字）",
+                case.id, message.author.display_name, len(text))
+    await _case_answer_arrived(case.id)
+    return True
+
+
+async def _start_case(*, guild, reporter, target, subject: str,
+                      witnesses: list, channel_id: int | None = None,
+                      message_id: int | None = None, message_text: str = "",
+                      respond=None) -> None:
+    """開一件舉發並把該問的人都問一輪。"""
+    case, blocked = moderation.open_case(
+        guild_id=guild.id, reporter_id=reporter.id,
+        reporter_name=reporter.display_name,
+        target_id=target.id, target_name=target.display_name,
+        subject=subject, channel_id=channel_id, message_id=message_id,
+        message_text=message_text)
+    if case is None:
+        if respond:
+            await respond(blocked)
+        return
+
+    asked = []
+    if gconf.get(guild.id, "MOD_ASK_ACCUSED"):
+        if await moderation.ask(bot, case, target, moderation.ACCUSED):
+            asked.append("當事人")
+    if guild_config.get(guild.id, "MOD_ASK_WITNESS"):
+        for w in witnesses[:config.MOD_MAX_WITNESSES]:
+            if await moderation.ask(bot, case, w, moderation.WITNESS):
+                asked.append(w.display_name)
+
+    fresh = moderation.get_case(case.id) or case
+    if moderation.all_answered(fresh):      # 一個都問不到 → 直接交給管理員
+        moderation.set_status(case.id, moderation.WAITING)
+        fresh = moderation.get_case(case.id) or fresh
+    await moderation.post_case(bot, fresh)
+
+    if respond:
+        note = ("我已經分別私訊了 " + "、".join(asked) + "，收到說法就會轉給管理員。"
+                if asked else "我問不到當事人（他可能關閉了私訊），已經直接交給管理員。")
+        await respond(
+            f"收到了，這件事我記成 **#{case.id}** 🚩\n{note}\n"
+            f"-# 你的說法和他們的說法只有管理員看得到，彼此看不到。")
+
+
+mod_group = bot.create_group("mod", "警告與舉發 ⚠️")
+
+
+@mod_group.command(name="warn", description="給某人一次警告 ⚠️")
+@discord.default_permissions(manage_messages=True)
+@discord.option("member", type=discord.Member, description="要警告誰")
+@discord.option("原因", description="為什麼警告他（他會收到這句話）")
+@discord.option("點數", type=int, description="這次記幾點（預設 1）", default=1,
+                min_value=1, max_value=10)
+async def mod_warn(ctx: discord.ApplicationContext, member: discord.Member,
+                   原因: str, 點數: int = 1):
+    check = moderation.may_punish(member, ctx.guild.me, moderation.ACT_TIMEOUT)
+    if not check.allowed and "權限" not in check.reason:
+        await ctx.respond(f"不能警告他：{check.reason}", ephemeral=True)
+        return
+
+    w = moderation.warn(guild_id=ctx.guild_id, user_id=member.id,
+                        user_name=member.display_name, reason=原因,
+                        points=點數, issued_by=ctx.author.id)
+    points = moderation.points_of(ctx.guild_id, member.id)
+    done = await moderation.enforce(ctx.guild, member, points=points, reason=原因)
+
+    text = (f"⚠️ 已警告 {member.mention}（記 {w.points} 點，累計 **{points} 點**）"
+            f"　`#{w.id}`")
+    if done.done:
+        mins = f" {done.minutes} 分鐘" if done.minutes else ""
+        text += (f"\n→ 踩到門檻，已自動"
+                 f"**{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}**")
+    elif done.why and done.why != "還沒踩到門檻":
+        text += f"\n→ 該處置但沒做成：{done.why}"
+    await ctx.respond(text)
+    await _tell_punished(ctx.guild, member.id, 原因, points, done)
+
+
+@mod_group.command(name="warnings", description="看某人的警告紀錄 📋")
+@discord.default_permissions(manage_messages=True)
+@discord.option("member", type=discord.Member, description="要看誰")
+async def mod_warnings(ctx: discord.ApplicationContext, member: discord.Member):
+    rows = moderation.warnings_of(ctx.guild_id, member.id, include_expired=True)
+    live = [w for w in rows if w.active]
+    embed = discord.Embed(
+        title=f"📋 {member.display_name} 的警告",
+        description=f"目前有效 **{sum(w.points for w in live)} 點**"
+                    f"（共 {len(rows)} 筆紀錄）",
+        color=0xF0B232)
+    for w in rows[:10]:
+        when = datetime.fromtimestamp(w.created_at).strftime("%m/%d %H:%M")
+        state = "" if w.active else ("（已撤銷）" if w.revoked_at else "（已失效）")
+        embed.add_field(name=f"#{w.id}　{w.points} 點　{when}{state}",
+                        value=w.reason[:300] or "—", inline=False)
+    embed.add_field(name="這個伺服器的門檻",
+                    value=moderation.ladder_text(ctx.guild_id), inline=False)
+    embed.set_footer(text="用 /mod unwarn 撤銷某一筆（點數會退回去）")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@mod_group.command(name="unwarn", description="撤銷一筆警告 ↩")
+@discord.default_permissions(manage_messages=True)
+@discord.option("編號", type=int, description="警告編號（/mod warnings 看得到）")
+@discord.option("解除處置", description="順便解除因此自動執行的禁言／停權",
+                choices=["要", "不用"], default="要")
+async def mod_unwarn(ctx: discord.ApplicationContext, 編號: int, 解除處置: str = "要"):
+    w = moderation.revoke(編號, ctx.author.id)
+    if w is None:
+        await ctx.respond("找不到這筆警告。", ephemeral=True)
+        return
+    points = moderation.points_of(ctx.guild_id, w.user_id)
+    text = f"↩ 已撤銷警告 `#{w.id}`（<@{w.user_id}> 剩 **{points} 點**）"
+
+    if 解除處置 == "要":
+        aid = moderation.last_action(ctx.guild_id, w.user_id)
+        if aid:
+            text += "\n→ " + await moderation.undo_action(ctx.guild, aid, ctx.author.id)
+    await ctx.respond(text)
+
+
+@mod_group.command(name="ladder", description="設定累積幾點做什麼處置 ⚖️")
+@discord.default_permissions(administrator=True)
+@discord.option("點數", type=int, description="累積到幾點", min_value=1, max_value=50)
+@discord.option("處置", description="到了做什麼",
+                choices=["禁言", "踢出", "停權", "移除這一階"])
+@discord.option("分鐘", type=int, description="禁言多久（只有禁言要填）",
+                default=60, min_value=1, max_value=40320)
+async def mod_ladder(ctx: discord.ApplicationContext, 點數: int, 處置: str,
+                     分鐘: int = 60):
+    rungs = [r for r in moderation.ladder(ctx.guild_id) if r["points"] != 點數]
+    if 處置 != "移除這一階":
+        action = {"禁言": moderation.ACT_TIMEOUT, "踢出": moderation.ACT_KICK,
+                  "停權": moderation.ACT_BAN}[處置]
+        rungs.append({"points": 點數, "action": action,
+                      "minutes": 分鐘 if action == moderation.ACT_TIMEOUT else 0})
+    rungs.sort(key=lambda r: r["points"])
+    gconf.set(ctx.guild_id, "MOD_LADDER", rungs, by=ctx.author.id)
+    logger.info("⚖️ %s 改了警告門檻 │ %s │ %s", ctx.author.display_name,
+                ctx.guild.name if ctx.guild else "?", rungs)
+
+    embed = discord.Embed(
+        title="⚖️ 警告門檻已更新",
+        description=moderation.ladder_text(ctx.guild_id),
+        color=0x00CC66)
+    embed.add_field(
+        name="怎麼運作",
+        value="警告點數**剛好踩到**某一階時，奈奈會自動執行那一階的處置。\n"
+              "-# 管理員、身分組比她高的人她碰不到；每次處置都留紀錄，"
+              "`/mod unwarn` 撤銷警告時可以順便解除。",
+        inline=False)
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@mod_group.command(name="cases", description="看還沒處理完的舉發 🚩")
+@discord.default_permissions(manage_messages=True)
+async def mod_cases(ctx: discord.ApplicationContext):
+    rows = moderation.open_cases(ctx.guild_id)
+    if not rows:
+        await ctx.respond("目前沒有進行中的舉發 🌸", ephemeral=True)
+        return
+    embed = discord.Embed(title="🚩 進行中的舉發", color=0xF0B232)
+    for c in rows:
+        waiting = [a.user_name for a in c.asks if not a.answered_at and not a.failed]
+        embed.add_field(
+            name=f"#{c.id}　{moderation._STATUS_LABEL.get(c.status, c.status)}",
+            value=(f"<@{c.reporter_id}> → <@{c.target_id}>\n{c.subject[:150]}"
+                   + (f"\n-# 還在等：{'、'.join(waiting)}" if waiting else "")),
+            inline=False)
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@bot.slash_command(name="report", description="舉發某個人的行為 🚩")
+@discord.option("member", type=discord.Member, description="你要舉發誰")
+@discord.option("事由", description="發生了什麼事")
+@discord.option("證人1", type=discord.Member, required=False,
+                description="當時在場的人（我會分別私訊問他們）")
+@discord.option("證人2", type=discord.Member, required=False, description="（選填）")
+@discord.option("證人3", type=discord.Member, required=False, description="（選填）")
+async def slash_report(ctx: discord.ApplicationContext, member: discord.Member,
+                       事由: str, 證人1: discord.Member = None,
+                       證人2: discord.Member = None, 證人3: discord.Member = None):
+    if ctx.guild is None:
+        await ctx.respond("這個指令要在伺服器裡用 🌸", ephemeral=True)
+        return
+    if not gconf.get(ctx.guild_id, "MOD_ENABLED"):
+        await ctx.respond("這個伺服器沒有開啟舉發功能。", ephemeral=True)
+        return
+    await ctx.defer(ephemeral=True)
+
+    witnesses = [w for w in (證人1, 證人2, 證人3)
+                 if w and not w.bot and w.id not in (ctx.author.id, member.id)]
+    await _start_case(
+        guild=ctx.guild, reporter=ctx.author, target=member, subject=事由,
+        witnesses=witnesses, channel_id=ctx.channel_id,
+        respond=lambda t: ctx.followup.send(t, ephemeral=True))
+
+
+@bot.message_command(name="🚩 舉發這則訊息")
+async def report_message_cmd(ctx: discord.ApplicationContext,
+                             message: discord.Message):
+    """右鍵某則訊息直接舉發 —— 不用再描述「是哪一則」。"""
+    if ctx.guild is None:
+        await ctx.respond("這個指令要在伺服器裡用 🌸", ephemeral=True)
+        return
+    if message.author.id == ctx.author.id:
+        await ctx.respond("那是你自己的訊息喔 🌸", ephemeral=True)
+        return
+    await ctx.send_modal(ReportModal(message))
+
+
+class ReportModal(discord.ui.Modal):
+    """右鍵舉發時問「發生什麼事」。
+
+    一定要問：只有原文沒有前因後果的話，管理員看不出哪裡有問題 ——
+    同一句話在不同脈絡裡可能是玩笑也可能是攻擊。
+    """
+
+    def __init__(self, message: discord.Message) -> None:
+        super().__init__(title=f"舉發 {message.author.display_name} 的訊息"[:45])
+        self.target_message = message
+        self.add_item(discord.ui.InputText(
+            label="發生了什麼事？",
+            style=discord.InputTextStyle.long,
+            placeholder="這則訊息讓你不舒服的地方、前後發生了什麼。",
+            max_length=800, required=True))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        m = self.target_message
+        await _start_case(
+            guild=interaction.guild, reporter=interaction.user,
+            target=m.author, subject=(self.children[0].value or "").strip(),
+            witnesses=[], channel_id=m.channel.id, message_id=m.id,
+            message_text=m.content or "（沒有文字）",
+            respond=lambda t: interaction.followup.send(t, ephemeral=True))
+
+
+
+prompt_group = bot.create_group("prompt", "自訂奈奈在這個伺服器的提示詞 ✏️")
+
+
+@prompt_group.command(name="edit", description="改這個伺服器的提示詞 ✏️")
+@discord.default_permissions(administrator=True)
+@discord.option("項目", description="要改哪一個", choices=list(_PROMPT_KINDS))
+async def prompt_edit(ctx: discord.ApplicationContext, 項目: str):
+    if ctx.guild_id is None:
+        await ctx.respond("這個指令要在伺服器裡用。", ephemeral=True)
+        return
+    key, desc = _PROMPT_KINDS[項目]
+    await ctx.send_modal(PromptModal(ctx.guild_id, key, 項目,
+                                     _current_text(ctx.guild_id, key)))
+
+
+@prompt_group.command(name="show", description="看這個伺服器目前用的提示詞 📄")
+@discord.default_permissions(administrator=True)
+@discord.option("項目", description="要看哪一個", choices=list(_PROMPT_KINDS))
+async def prompt_show(ctx: discord.ApplicationContext, 項目: str):
+    key, desc = _PROMPT_KINDS[項目]
+    text = _current_text(ctx.guild_id, key)
+    custom = gconf.is_set(ctx.guild_id, key)
+
+    embed = discord.Embed(
+        title=f"✏️ {項目}",
+        description=desc + ("　**（這個伺服器自訂）**" if custom else "　（預設值）"),
+        color=0xFFB7C5,
+    )
+    # 太長就用檔案送 —— embed 只塞得下 4096 字，截斷等於看不到後半段
+    if len(text) <= 3800:
+        embed.add_field(name="目前內容", value=f"```\n{text[:1000]}\n```"
+                        if len(text) <= 1000 else f"```\n{text[:1000]}…\n```",
+                        inline=False)
+    if key != "REVIEW_FORM_FIELDS":
+        embed.add_field(
+            name="程式固定接在後面的部分（改不掉）",
+            value=("安全底線 + 訊息格式" if key == "PERSONA_PROMPT" else "回覆的 JSON 格式"),
+            inline=False)
+    embed.set_footer(text="用 /prompt edit 修改；/prompt reset 改回預設")
+
+    file = discord.File(io.BytesIO(text.encode("utf-8")),
+                        filename=f"{key.lower()}.txt")
+    await ctx.respond(embed=embed, file=file, ephemeral=True)
+
+
+@prompt_group.command(name="reset", description="把提示詞改回預設 ↩")
+@discord.default_permissions(administrator=True)
+@discord.option("項目", description="要重設哪一個", choices=list(_PROMPT_KINDS))
+async def prompt_reset(ctx: discord.ApplicationContext, 項目: str):
+    key, _ = _PROMPT_KINDS[項目]
+    if ctx.guild_id is None or not gconf.is_set(ctx.guild_id, key):
+        await ctx.respond(f"「{項目}」本來就是預設值。", ephemeral=True)
+        return
+    gconf.clear(ctx.guild_id, key)
+    logger.info("⚙️ %s 把「%s」改回預設 │ %s", ctx.author.display_name, 項目,
+                ctx.guild.name if ctx.guild else "?")
+    await ctx.respond(f"↩ 「{項目}」已改回預設。", ephemeral=True)
+
+
+# ── 她待在哪些伺服器（只有擁有者能用）──────────────────
+
+def _is_owner(user_id: int) -> bool:
+    return config.OWNER_ID and user_id == config.OWNER_ID
+
+
+guild_group = bot.create_group("guilds", "管理奈奈待在哪些伺服器 🏠")
+
+
+@guild_group.command(name="list", description="列出她目前在哪些伺服器 🏠")
+async def guilds_list(ctx: discord.ApplicationContext):
+    if not _is_owner(ctx.author.id):
+        await ctx.respond("這個指令只有擁有者能用。", ephemeral=True)
+        return
+
+    allowed = gconf.allowed_guilds()
+    lines = []
+    for g in sorted(bot.guilds, key=lambda x: -(x.member_count or 0)):
+        mark = "✅" if (not allowed or g.id in allowed) else "🚫"
+        lines.append(f"{mark} **{g.name}**　`{g.id}`　{g.member_count or '?'} 人")
+
+    embed = discord.Embed(
+        title=f"🏠 目前在 {len(bot.guilds)} 個伺服器",
+        description="\n".join(lines) or "（一個都沒有）",
+        color=0x5865F2)
+    embed.set_footer(text="🚫 = 不在白名單，她不會在那裡回應｜/guilds leave 可以讓她退出")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@guild_group.command(name="allow", description="允許某個伺服器使用奈奈 ✅")
+@discord.option("guild_id", description="伺服器 ID（/guilds list 看得到）")
+async def guilds_allow(ctx: discord.ApplicationContext, guild_id: str):
+    if not _is_owner(ctx.author.id):
+        await ctx.respond("這個指令只有擁有者能用。", ephemeral=True)
+        return
+    try:
+        gid = int(guild_id.strip())
+    except ValueError:
+        await ctx.respond("伺服器 ID 要是數字。", ephemeral=True)
+        return
+    gconf.allow_guild(gid, by=ctx.author.id)
+    g = bot.get_guild(gid)
+    await ctx.respond(f"✅ 已允許 **{g.name if g else gid}**。", ephemeral=True)
+
+
+@guild_group.command(name="leave", description="讓她退出某個伺服器 👋")
+@discord.option("guild_id", description="伺服器 ID")
+async def guilds_leave(ctx: discord.ApplicationContext, guild_id: str):
+    if not _is_owner(ctx.author.id):
+        await ctx.respond("這個指令只有擁有者能用。", ephemeral=True)
+        return
+    try:
+        gid = int(guild_id.strip())
+    except ValueError:
+        await ctx.respond("伺服器 ID 要是數字。", ephemeral=True)
+        return
+    if gid == ctx.guild_id:
+        await ctx.respond("不能從那個伺服器裡面叫她退出那個伺服器 🌸", ephemeral=True)
+        return
+
+    g = bot.get_guild(gid)
+    gconf.disallow_guild(gid, by=ctx.author.id)
+    if g is not None:
+        await g.leave()
+        logger.info("👋 已退出伺服器 %s（%d）│ 由 %s", g.name, gid, ctx.author.display_name)
+        await ctx.respond(f"👋 已退出 **{g.name}** 並移出白名單。", ephemeral=True)
+    else:
+        await ctx.respond(f"她本來就不在 `{gid}`，已從白名單移除。", ephemeral=True)
+
+
+
 settings_group = bot.create_group("settings", "奈奈機器人設定 ⚙️")
+
+
+@settings_group.command(name="ticket_channel", description="設定客服單的管理員頻道 🎫")
+@discord.default_permissions(administrator=True)
+@discord.option("channel", type=discord.TextChannel, description="處置結果與待決定的單會貼到這裡")
+async def settings_ticket_channel(ctx: discord.ApplicationContext,
+                                  channel: discord.TextChannel):
+    gconf.set(ctx.guild_id, "TICKET_STAFF_CHANNEL_ID", channel.id, by=ctx.author.id)
+    logger.info("⚙️ 客服單管理頻道已更新: #%s (%d) │ 設定者: %s",
+                channel.name, channel.id, ctx.author.display_name)
+
+    embed = discord.Embed(
+        title="⚙️ 設定已更新",
+        description=f"客服單的管理員頻道設定為 {channel.mention}",
+        color=0x00CC66,
+    )
+    embed.add_field(
+        name="📋 這個頻道會收到什麼",
+        value="• 奈奈刪掉訊息之後的通知（附「↩ 還原」按鈕）\n"
+              "• 她判斷過但**沒有權限自己動手**的單（附「🗑️ 我來刪」）\n"
+              "• 需要人介入調解的單",
+        inline=False,
+    )
+    embed.set_footer(text=f"設定者: {ctx.author.display_name}")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@settings_group.command(name="ticket_protect",
+                        description="把這個頻道設成客服單不能自動刪訊息的保護頻道 🛡️")
+@discord.default_permissions(administrator=True)
+@discord.option("channel", type=discord.TextChannel, description="公告、規則這類頻道")
+@discord.option("開關", description="加入或移除", choices=["加入", "移除"], default="加入")
+async def settings_ticket_protect(ctx: discord.ApplicationContext,
+                                  channel: discord.TextChannel, 開關: str = "加入"):
+    current = list(gconf.get(ctx.guild_id, "TICKET_PROTECTED_CHANNELS") or ())
+
+    if 開關 == "加入":
+        if channel.id in current:
+            await ctx.respond(f"{channel.mention} 本來就在保護名單裡了。", ephemeral=True)
+            return
+        current.append(channel.id)
+        msg = f"{channel.mention} 加入保護名單，奈奈不會自動刪這裡的訊息。"
+    else:
+        if channel.id not in current:
+            await ctx.respond(f"{channel.mention} 不在保護名單裡。", ephemeral=True)
+            return
+        current.remove(channel.id)
+        msg = f"{channel.mention} 已移出保護名單。"
+
+    gconf.set(ctx.guild_id, "TICKET_PROTECTED_CHANNELS", current, by=ctx.author.id)
+    logger.info("⚙️ 客服單保護頻道：%s #%s │ 目前 %s",
+                開關, channel.name, current)
+
+    listed = "、".join(f"<#{c}>" for c in current) or "（沒有）"
+    await ctx.respond(f"{msg}\n-# 目前的保護名單：{listed}", ephemeral=True)
+
+
+@settings_group.command(name="ticket_delete",
+                        description="要不要讓奈奈自己刪違規訊息 🗑️")
+@discord.default_permissions(administrator=True)
+@discord.option("開關", description="關掉的話她一樣會判斷，但一律交給管理員按",
+                choices=["開", "關"])
+async def settings_ticket_delete(ctx: discord.ApplicationContext, 開關: str):
+    gconf.set(ctx.guild_id, "TICKET_AI_CAN_DELETE", 開關 == "開", by=ctx.author.id)
+    logger.info("⚙️ 奈奈可否自己刪訊息：%s │ %s │ 設定者: %s",
+                開關, ctx.guild.name if ctx.guild else "?", ctx.author.display_name)
+
+    if 開關 == "開":
+        text = (f"奈奈可以自己刪違規訊息了（信心要達 "
+                f"{config.TICKET_DELETE_MIN_CONFIDENCE:.0%} 以上）。\n"
+                "-# 管理員／版主的訊息、受保護頻道、超過 "
+                f"{config.TICKET_DELETE_MAX_AGE_HOURS} 小時的訊息她一律不碰，"
+                "刪掉的都留有備份可以還原。")
+    else:
+        text = "關掉了。她一樣會判斷，但所有處置都改成貼到管理頻道等人按。"
+
+    await ctx.respond(text, ephemeral=True)
+
+
+@settings_group.command(name="ticket_thread",
+                        description="客服單要不要開私密討論串 🧵")
+@discord.default_permissions(administrator=True)
+@discord.option("模式", description="needed=需要時才開／always=每張都開／off=都不開",
+                choices=["needed", "always", "off"])
+async def settings_ticket_thread(ctx: discord.ApplicationContext, 模式: str):
+    gconf.set(ctx.guild_id, "TICKET_THREAD_MODE", 模式, by=ctx.author.id)
+    logger.info("⚙️ 客服單討論串模式：%s │ 設定者: %s", 模式, ctx.author.display_name)
+
+    text = {
+        "needed": "需要繼續談的時候才開（刪了訊息、要轉管理員、被擋下來）。\n"
+                  "-# 一句話回完的問題不會開，免得頻道列表積一堆沒人再回的串。",
+        "always": "每一張單都會開一個私密討論串。",
+        "off": "都不開，全部用只有本人看得到的回覆。",
+    }[模式]
+    await ctx.respond(f"設定好了：**{模式}**\n{text}", ephemeral=True)
+
+
+@settings_group.command(name="ticket_timeout",
+                        description="要不要讓奈奈禁言洗版的人 🔇")
+@discord.default_permissions(administrator=True)
+@discord.option("開關", description="預設是關的 —— 禁言比刪訊息重得多",
+                choices=["開", "關"])
+async def settings_ticket_timeout(ctx: discord.ApplicationContext, 開關: str):
+    gconf.set(ctx.guild_id, "TICKET_AI_CAN_TIMEOUT", 開關 == "開", by=ctx.author.id)
+    logger.info("⚙️ 奈奈可否禁言：%s │ %s │ 設定者: %s",
+                開關, ctx.guild.name if ctx.guild else "?", ctx.author.display_name)
+
+    if 開關 == "開":
+        text = (f"打開了。她只會在對方**正在洗版或連續攻擊**時用，"
+                f"最長 {config.TICKET_TIMEOUT_MAX_MINUTES} 分鐘。\n"
+                "-# 管理員／身分組比她高的人她碰不到；每次禁言都會通知你們，"
+                "附「🔊 解除禁言」。")
+    else:
+        text = "關掉了。她最多只會刪訊息，禁言一律交給管理員決定。"
+    await ctx.respond(text, ephemeral=True)
+
+
+@settings_group.command(name="ticket_unban", description="解除某個人的開單限制 🎫")
+@discord.default_permissions(manage_messages=True)
+@discord.option("user", type=discord.Member, description="要解除限制的人")
+async def settings_ticket_unban(ctx: discord.ApplicationContext,
+                                user: discord.Member):
+    perms = getattr(ctx.author, "guild_permissions", None)
+    if not (perms and (perms.manage_messages or perms.manage_guild)):
+        await ctx.respond("這個要有「管理訊息」權限才能用。", ephemeral=True)
+        return
+
+    n, until = tickets.strikes_of(user.id)
+    if not n and not until:
+        await ctx.respond(f"{user.mention} 沒有被限制。", ephemeral=True)
+        return
+
+    tickets.clear_strikes(user.id)
+    logger.info("🎫 解除開單限制 │ %s（%d）│ 由 %s",
+                user.display_name, user.id, ctx.author.display_name)
+    await ctx.respond(f"已經解除 {user.mention} 的開單限制（原本累計 {n} 次）。",
+                      ephemeral=True)
+
+
+@settings_group.command(name="ticket_status", description="看客服單目前的設定 🎫")
+@discord.default_permissions(administrator=True)
+async def settings_ticket_status(ctx: discord.ApplicationContext):
+    g = ctx.guild_id
+    own_staff = gconf.get(g, "TICKET_STAFF_CHANNEL_ID")
+    staff = own_staff or gconf.get(g, "ALERT_CHANNEL_ID")
+    embed = discord.Embed(title=f"🎫 客服單設定｜{ctx.guild.name if ctx.guild else ''}",
+                          color=0x5865F2)
+    embed.add_field(name="功能",
+                    value="開啟" if gconf.get(g, "TICKET_ENABLED") else "關閉", inline=True)
+    embed.add_field(
+        name="管理頻道",
+        value=(f"<#{staff}>" + ("（借用警告頻道）" if not own_staff else ""))
+              if staff else "⚠️ 沒設定",
+        inline=True)
+    embed.add_field(name="可自己刪訊息",
+                    value="是" if gconf.get(g, "TICKET_AI_CAN_DELETE") else "否（一律人工）",
+                    inline=True)
+    embed.add_field(name="信心門檻",
+                    value=f"{config.TICKET_DELETE_MIN_CONFIDENCE:.0%}", inline=True)
+    embed.add_field(name="訊息年齡上限",
+                    value=f"{config.TICKET_DELETE_MAX_AGE_HOURS} 小時", inline=True)
+    embed.add_field(name="刪除上限",
+                    value=f"每單 {config.TICKET_MAX_DELETES_PER_TICKET}／"
+                          f"每小時 {config.TICKET_MAX_DELETES_PER_HOUR}",
+                    inline=True)
+    embed.add_field(name="可禁言",
+                    value=("是（上限 "
+                           f"{config.TICKET_TIMEOUT_MAX_MINUTES} 分）"
+                           if gconf.get(g, "TICKET_AI_CAN_TIMEOUT") else "否（預設關閉）"),
+                    inline=True)
+    embed.add_field(name="垃圾單處置",
+                    value=f"累計 {config.TICKET_STRIKE_BAN_AT} 次 → 停權 "
+                          f"{config.TICKET_BAN_HOURS} 小時",
+                    inline=True)
+    embed.add_field(name="私密討論串",
+                    value={"needed": "需要時才開", "always": "每張都開",
+                           "off": "不開"}.get(gconf.get(g, "TICKET_THREAD_MODE"),
+                                              gconf.get(g, "TICKET_THREAD_MODE")),
+                    inline=True)
+    embed.add_field(
+        name="保護頻道（不自動刪）",
+        value="、".join(f"<#{c}>" for c in (gconf.get(g, "TICKET_PROTECTED_CHANNELS") or ()))
+              or "（沒有）",
+        inline=False)
+    await ctx.respond(embed=embed, ephemeral=True)
 
 
 @settings_group.command(name="alert_channel", description="設定危險訊息警告頻道 🚨")
@@ -2696,8 +4207,7 @@ async def settings_alert_channel(
     channel: discord.TextChannel,
 ):
     """設定危險訊息警告頻道（僅管理員）"""
-    config.ALERT_CHANNEL_ID = channel.id
-    config.save_settings()
+    gconf.set(ctx.guild_id, "ALERT_CHANNEL_ID", channel.id, by=ctx.author.id)
     logger.info("⚙️ 警告頻道已更新: #%s (%d) │ 設定者: %s", channel.name, channel.id, ctx.author.display_name)
 
     embed = discord.Embed(
@@ -2718,8 +4228,7 @@ async def settings_alert_channel(
 @discord.default_permissions(administrator=True)
 async def settings_disable_alert(ctx: discord.ApplicationContext):
     """停用危險訊息警告（僅管理員）"""
-    config.ALERT_CHANNEL_ID = None
-    config.save_settings()
+    gconf.set(ctx.guild_id, "ALERT_CHANNEL_ID", None, by=ctx.author.id)
     logger.info("⚙️ 警告頻道已停用 │ 設定者: %s", ctx.author.display_name)
 
     await ctx.respond(
@@ -2736,11 +4245,14 @@ async def settings_disable_alert(ctx: discord.ApplicationContext):
 @discord.default_permissions(administrator=True)
 async def settings_view(ctx: discord.ApplicationContext):
     """查看目前的機器人設定（僅管理員）"""
-    alert_ch = bot.get_channel(config.ALERT_CHANNEL_ID) if config.ALERT_CHANNEL_ID else None
+    g = ctx.guild_id
+    _alert_id = gconf.get(g, "ALERT_CHANNEL_ID")
+    alert_ch = bot.get_channel(_alert_id) if _alert_id else None
     alert_text = alert_ch.mention if alert_ch else "❌ 未設定"
 
     embed = discord.Embed(
-        title=f"⚙️ {config.BOT_NAME} 目前設定",
+        title=f"⚙️ {config.BOT_NAME} 在「{ctx.guild.name if ctx.guild else '這裡'}」的設定",
+        description="這些設定**只影響這個伺服器**；標了 ✏️ 的是你們自己改過的。",
         color=0xFFB7C5,
     )
     embed.add_field(name="🚨 警告頻道", value=alert_text, inline=True)
@@ -2751,27 +4263,47 @@ async def settings_view(ctx: discord.ApplicationContext):
     embed.add_field(name="🎚️ 情緒門檻", value=f"強度 >= {getattr(config, 'EMOTION_THRESHOLD', 2)}", inline=True)
 
     # 審核設定
-    review_ch = bot.get_channel(config.REVIEW_CHANNEL_ID) if config.REVIEW_CHANNEL_ID else None
+    _rv, _rm, _ad = (gconf.get(g, "REVIEW_CHANNEL_ID"),
+                     gconf.get(g, "REVIEW_REMOVE_ROLE_ID"),
+                     gconf.get(g, "REVIEW_ADD_ROLE_ID"))
+    review_ch = bot.get_channel(_rv) if _rv else None
     review_ch_text = review_ch.mention if review_ch else "❌ 未設定"
-    remove_role = ctx.guild.get_role(config.REVIEW_REMOVE_ROLE_ID) if config.REVIEW_REMOVE_ROLE_ID and ctx.guild else None
-    add_role = ctx.guild.get_role(config.REVIEW_ADD_ROLE_ID) if config.REVIEW_ADD_ROLE_ID and ctx.guild else None
+    remove_role = ctx.guild.get_role(_rm) if _rm and ctx.guild else None
+    add_role = ctx.guild.get_role(_ad) if _ad and ctx.guild else None
+
+    def _mark(key: str) -> str:
+        return " ✏️" if gconf.is_set(g, key) else ""
 
     embed.add_field(
-        name="📋 審核系統",
+        name="📋 入群審核",
         value=(
-            f"• 審核頻道: {review_ch_text}\n"
-            f"• 移除角色: {remove_role.mention if remove_role else '❌ 未設定'}\n"
+            f"• 審核頻道: {review_ch_text}{_mark('REVIEW_CHANNEL_ID')}\n"
+            f"• 移除角色: {remove_role.mention if remove_role else '❌ 未設定'}"
+            f"{_mark('REVIEW_REMOVE_ROLE_ID')}\n"
             f"• 加上角色: {add_role.mention if add_role else '❌ 未設定'}"
+            f"{_mark('REVIEW_ADD_ROLE_ID')}\n"
+            f"• 審核規則: {'✏️ 自訂' if gconf.is_set(g, 'REVIEW_RULES') else '預設'}"
+            f"（`/prompt show 入群審核規則` 看內容）\n"
+            f"• 表單欄位: {'、'.join(gconf.form_fields(g))}"
+            f"{_mark('REVIEW_FORM_FIELDS')}"
         ),
         inline=False,
     )
+    embed.add_field(
+        name="🌸 角色設定",
+        value=("✏️ 這個伺服器有自己的角色設定"
+               if gconf.is_set(g, "PERSONA_PROMPT") else "預設的奈奈")
+              + "（`/prompt show 角色設定` 看內容）",
+        inline=False,
+    )
 
-    focus_ch = bot.get_channel(config.FOCUS_REVIEW_CHANNEL_ID) if config.FOCUS_REVIEW_CHANNEL_ID else None
+    _fc = gconf.get(g, "FOCUS_REVIEW_CHANNEL_ID")
+    focus_ch = bot.get_channel(_fc) if _fc else None
     embed.add_field(
         name="🔎 重點關注審核",
         value=(
             f"• 審核頻道: {focus_ch.mention if focus_ch else '❌ 未設定'}\n"
-            f"• 審核模式: {'🤖 AI' if config.FOCUS_REVIEW_MODE == 'ai' else '👤 人工'}\n"
+            f"• 審核模式: {'🤖 AI' if gconf.get(g, 'FOCUS_REVIEW_MODE') == 'ai' else '👤 人工'}\n"
             f"• 關注人數: {len(config.FOCUS_WATCHED_USERS)}\n"
             f"• 待審訊息: {focus_review.pending_count()}"
         ),
@@ -2779,7 +4311,8 @@ async def settings_view(ctx: discord.ApplicationContext):
     )
     
     # 聊天與回覆設定
-    fixed_ch = bot.get_channel(config.FIXED_REPLY_CHANNEL_ID) if config.FIXED_REPLY_CHANNEL_ID else None
+    _fx = gconf.get(g, "FIXED_REPLY_CHANNEL_ID")
+    fixed_ch = bot.get_channel(_fx) if _fx else None
     embed.add_field(
         name="💬 聊天與偏好",
         value=(
@@ -2822,8 +4355,7 @@ async def settings_review_channel(
     channel: discord.TextChannel,
 ):
     """設定新成員審核頻道（僅管理員）"""
-    config.REVIEW_CHANNEL_ID = channel.id
-    config.save_settings()
+    gconf.set(ctx.guild_id, "REVIEW_CHANNEL_ID", channel.id, by=ctx.author.id)
     logger.info("⚙️ 審核頻道已更新: #%s (%d) │ 設定者: %s", channel.name, channel.id, ctx.author.display_name)
 
     await ctx.respond(
@@ -2844,8 +4376,7 @@ async def settings_review_remove_role(
     role: discord.Role,
 ):
     """設定審核通過後要移除的角色（僅管理員）"""
-    config.REVIEW_REMOVE_ROLE_ID = role.id
-    config.save_settings()
+    gconf.set(ctx.guild_id, "REVIEW_REMOVE_ROLE_ID", role.id, by=ctx.author.id)
     logger.info("⚙️ 審核移除角色: %s (%d) │ 設定者: %s", role.name, role.id, ctx.author.display_name)
 
     await ctx.respond(
@@ -2866,8 +4397,7 @@ async def settings_review_add_role(
     role: discord.Role,
 ):
     """設定審核通過後要加上的角色（僅管理員）"""
-    config.REVIEW_ADD_ROLE_ID = role.id
-    config.save_settings()
+    gconf.set(ctx.guild_id, "REVIEW_ADD_ROLE_ID", role.id, by=ctx.author.id)
     logger.info("⚙️ 審核加上角色: %s (%d) │ 設定者: %s", role.name, role.id, ctx.author.display_name)
 
     await ctx.respond(
@@ -2891,8 +4421,8 @@ async def settings_fixed_channel(
     channel: discord.TextChannel = None,
 ):
     """設定專屬對話頻道（僅管理員）"""
-    config.FIXED_REPLY_CHANNEL_ID = channel.id if channel else None
-    config.save_settings()
+    gconf.set(ctx.guild_id, "FIXED_REPLY_CHANNEL_ID",
+              channel.id if channel else None, by=ctx.author.id)
     logger.info("⚙️ 專屬回覆頻道已更新: %s │ 設定者: %s", channel.name if channel else "無", ctx.author.display_name)
 
     desc = f"未來在 {channel.mention} 裡的任何發言，都會直接觸發奈奈回覆！" if channel else "已取消專屬對話頻道設定。"
@@ -3315,6 +4845,7 @@ async def slash_join(ctx: discord.ApplicationContext):
         return
 
     # 連接語音伺服器
+    bridge.guild_id = getattr(ctx.guild, "id", None)   # 語音也要用這個伺服器的角色設定
     if not bridge.is_connected:
         threading.Thread(target=bridge.connect, daemon=True).start()
         for _ in range(20):
@@ -3805,6 +5336,7 @@ async def deliver_reminders():
                 msg = await llm_client.generate_support_response(
                     user_message=config.AUTO_CHECKIN_PROMPT.format(trigger=rem.text),
                     memory_context=mem_ctx,
+                    guild_id=getattr(getattr(target, "guild", None), "id", None),
                 )
                 if not msg:
                     logger.warning("💛 自動關心 #%d 生成失敗，跳過", rem.id)
@@ -3829,6 +5361,7 @@ async def deliver_reminders():
                 msg = await llm_client.generate_support_response(
                     user_message=config.CHECKIN_PROMPT,
                     memory_context=mem_ctx,
+                    guild_id=getattr(getattr(target, "guild", None), "id", None),
                 )
                 if not msg:
                     logger.warning("💛 主動關心 #%d 生成失敗，跳過", rem.id)
