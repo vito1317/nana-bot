@@ -37,6 +37,7 @@ import attachments
 import browser
 import chime
 import config
+import digest
 import explain
 import guild_config as gconf
 import llm_client
@@ -47,6 +48,7 @@ import moderation
 import reactions
 import reaction_memory
 import reminders
+import settings_nl
 import focus_review
 import numpy as np
 
@@ -223,6 +225,8 @@ async def on_ready():
         deliver_reminders.start()
     if config.PROFILE_STATS_ENABLED and not update_profile_stats.is_running():
         update_profile_stats.start()
+    if config.DIGEST_ENABLED and not post_digests.is_running():
+        post_digests.start()
 
 
 async def _activity_resume(user_id: int, **kw) -> None:
@@ -1190,6 +1194,7 @@ async def handle_direct_conversation(
             delegate = author
 
     is_admin = bool(message.guild and message.author.guild_permissions.manage_guild)
+    is_admin_full = bool(message.guild and message.author.guild_permissions.administrator)
     agent_text = content
     if target_user:   # 把 @提及換成名字，免得 <@id> 干擾 LLM 解析
         for tag in (f"<@{target_user.id}>", f"<@!{target_user.id}>"):
@@ -1202,6 +1207,22 @@ async def handle_direct_conversation(
         if recent:
             last_browse = (f"{recent['task']}（結果：{recent['status']}"
                            f"{'／' + recent['summary'][:80] if recent['summary'] else ''}）")
+
+    # ── 他是不是在用講的改設定 ──
+    # 管理員才會走到這條（權限在裡面檢查）。接手了就不再走一般聊天。
+    if await handle_settings_talk(message, agent_text):
+        await progress.clear()
+        session.add_message("user", f"[{user_name}] 說：{content}")
+        return
+    # 不是管理員、但話聽起來是在要她改設定 → 不另外打模型，
+    # 搭等一下那次聊天的便車，讓她自己講清楚這要管理員才改得動
+    settings_note = ""
+    if (config.SETTINGS_NL_ENABLED and message.guild is not None
+            and not is_admin_full and settings_nl.looks_like(agent_text)):
+        settings_note = ("\n\n## 說明\n他聽起來可能是想請你改這個伺服器的設定。"
+                         "如果是的話，跟他說這要**管理員**才改得動，"
+                         "請他找管理員、或請管理員直接跟你講一聲就可以了。"
+                         "如果他其實不是在講設定，就當沒看到這段，正常回他。")
 
     agent_result = await agent.handle(
         agent_text, user_id=user_id, user_name=user_name, channel_id=channel_id,
@@ -1315,6 +1336,7 @@ async def handle_direct_conversation(
         extra_prompt += f"\n\n## 你剛剛幫他做的事\n{agent_result.context}"
     # 自動判定要開瀏覽器時，讓她知道自己已經去做了（別讓她編造結果）
     extra_prompt += extra_browse_note
+    extra_prompt += settings_note
 
     # 剛剛才上網看過的內容 —— 帶著它，追問才答得出來。
     # 少了這段的話：她捲完整個網站、截圖也傳了，使用者追問「那個演算法有什麼特點」
@@ -5849,6 +5871,324 @@ async def guilds_leave(ctx: discord.ApplicationContext, guild_id: str):
 
 
 
+# ═══════════════════════════════════════════════════════
+# 每日／每週匯報 📰（模組在 digest.py）
+# ═══════════════════════════════════════════════════════
+
+digest_group = bot.create_group("digest", "每日／每週匯報 📰")
+
+
+def _digest_summary(guild_id: int) -> str:
+    cid = gconf.get(guild_id, "DIGEST_CHANNEL_ID")
+    hhmm = digest.parse_time(gconf.get(guild_id, "DIGEST_TIME"))
+    wd = int(gconf.get(guild_id, "DIGEST_WEEKLY_DAY") or -1)
+    src_ids = gconf.get(guild_id, "DIGEST_SOURCE_CHANNELS") or []
+    return (
+        f"• 狀態：{'✅ 開啟' if digest.enabled(guild_id) else '❌ 關閉'}\n"
+        f"• 貼到：{f'<#{cid}>' if cid else '❌ 還沒設（沒設就等於沒開）'}\n"
+        f"• 日報：每天 {('%02d:%02d' % hhmm) if hhmm else '❌ 時間沒設好'}\n"
+        f"• 週報：{digest.weekday_name(wd)}\n"
+        f"• 讀哪些頻道："
+        + ("、".join(f"<#{c}>" for c in src_ids[:8])
+           if src_ids else f"自動挑最熱鬧的 {config.DIGEST_MAX_CHANNELS} 個公開頻道")
+    )
+
+
+@digest_group.command(name="setup", description="開啟每日匯報 📰")
+@discord.default_permissions(administrator=True)
+@discord.option("頻道", discord.TextChannel, description="匯報要貼到哪")
+@discord.option("時間", description="每天幾點（例：22:00）", default="")
+@discord.option("週報", description="每週的總整理要在星期幾發",
+                choices=["星期一", "星期二", "星期三", "星期四", "星期五",
+                         "星期六", "星期日", "不發"], default="")
+async def digest_setup(ctx: discord.ApplicationContext,
+                       頻道: discord.TextChannel, 時間: str = "",
+                       週報: str = ""):
+    g = ctx.guild_id
+    if 時間:
+        hhmm = digest.parse_time(時間)
+        if hhmm is None:
+            await ctx.respond("時間看不懂耶，像 `22:00` 這樣寫就可以 🌸",
+                              ephemeral=True)
+            return
+        gconf.set(g, "DIGEST_TIME", "%02d:%02d" % hhmm, by=ctx.author.id)
+    if 週報:
+        wd = -1 if 週報 == "不發" else "一二三四五六日".index(週報[-1])
+        gconf.set(g, "DIGEST_WEEKLY_DAY", wd, by=ctx.author.id)
+    gconf.set(g, "DIGEST_CHANNEL_ID", 頻道.id, by=ctx.author.id)
+    gconf.set(g, "DIGEST_ENABLED", True, by=ctx.author.id)
+    logger.info("📰 %s 開了匯報 → #%s │ %s", ctx.author.display_name,
+                頻道.name, ctx.guild.name if ctx.guild else "?")
+
+    embed = discord.Embed(title="📰 每日匯報已開啟", color=0x00CC66,
+                          description=_digest_summary(g))
+    embed.add_field(
+        name="她會寫什麼",
+        value="大家花時間聊的話題、值得記一下的好事（生日、考上了、揪活動）。\n"
+              "用她自己的話講，**不會引用任何人的原句**。",
+        inline=False)
+    embed.add_field(
+        name="她不會寫什麼",
+        value="• 只讀**公開頻道** —— 私訊、私人聊天室、討論串、管理頻道都不讀\n"
+              "• 難過、求助、生病、感情、金錢的內容**在送進模型之前就被丟掉**\n"
+              "• 爭執、檢舉、處置一個字都不提\n"
+              "• 那段時間沒什麼事 → 那天就不發（不會貼「今天很安靜」洗頻）",
+        inline=False)
+    embed.set_footer(text="先用 /digest now 看一眼她會寫成什麼樣子")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@digest_group.command(name="off", description="關掉每日匯報 📰")
+@discord.default_permissions(administrator=True)
+async def digest_off(ctx: discord.ApplicationContext):
+    gconf.set(ctx.guild_id, "DIGEST_ENABLED", False, by=ctx.author.id)
+    await ctx.respond("📰 匯報關掉了，她不會再自己貼 🌸\n"
+                      "-# 頻道和時間都留著，`/digest setup` 可以再打開。",
+                      ephemeral=True)
+
+
+@digest_group.command(name="status", description="看匯報目前的設定 📰")
+@discord.default_permissions(administrator=True)
+async def digest_status(ctx: discord.ApplicationContext):
+    g = ctx.guild_id
+    embed = discord.Embed(title="📰 匯報設定", color=0xFFB7C5,
+                          description=_digest_summary(g))
+    last_d = digest.last_sent(g, digest.DAILY) or "還沒發過"
+    last_w = digest.last_sent(g, digest.WEEKLY) or "還沒發過"
+    embed.add_field(name="上次發送",
+                    value=f"• 日報：{last_d}\n• 週報：{last_w}", inline=False)
+    if ctx.guild:
+        picked = digest.source_channels(ctx.guild)
+        embed.add_field(
+            name=f"現在會讀這 {len(picked)} 個頻道",
+            value="、".join(f"<#{c.id}>" for c in picked) or "（一個都沒有）",
+            inline=False)
+    embed.set_footer(text="用講的也可以改：「匯報改到晚上十一點」")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@digest_group.command(name="now", description="現在就產一份來看看 📰")
+@discord.default_permissions(administrator=True)
+@discord.option("範圍", choices=["今天", "這一週"], default="今天")
+@discord.option("公開", description="要不要真的貼到匯報頻道",
+                choices=["只給我看", "貼出去"], default="只給我看")
+async def digest_now(ctx: discord.ApplicationContext, 範圍: str = "今天",
+                     公開: str = "只給我看"):
+    """先看過再決定貼不貼。
+
+    測試一個會公告給全伺服器的東西，預設不該真的公告出去 ——
+    管理員想看的是「她會寫成什麼樣」，不是「幫我發一則」。
+    """
+    kind = digest.DAILY if 範圍 == "今天" else digest.WEEKLY
+    await ctx.defer(ephemeral=(公開 == "只給我看"))
+    try:
+        got = await digest.build(ctx.guild, kind)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("📰 手動產匯報失敗：%s", e)
+        await ctx.followup.send(f"產不出來 🥲（{e}）", ephemeral=True)
+        return
+
+    if got.embed is None:
+        await ctx.followup.send(f"這次沒有匯報：{got.why} 🌸", ephemeral=True)
+        return
+    if 公開 == "只給我看":
+        await ctx.followup.send(
+            content="-# 這是預覽，還沒貼出去。要貼的話把「公開」選成「貼出去」。",
+            embed=got.embed, ephemeral=True)
+        return
+
+    cid = gconf.get(ctx.guild_id, "DIGEST_CHANNEL_ID")
+    target = bot.get_channel(cid) if cid else ctx.channel
+    await target.send(embed=got.embed)
+    await ctx.followup.send(f"📰 貼到 {target.mention} 了 🌸", ephemeral=True)
+
+
+# ═══════════════════════════════════════════════════════
+# 用講的改設定 🗣️（模組在 settings_nl.py）
+# ═══════════════════════════════════════════════════════
+
+
+class _GuildLookup(settings_nl.Lookup):
+    """把模型講的名字對回這個伺服器裡**真正存在**的頻道／身分組。
+
+    模型只會回一個名字（它被明確要求不要自己編 ID）。對應不上就讓它失敗 ——
+    猜一個名字很像的頻道，結果是把警告往錯的地方送。
+    """
+
+    def __init__(self, guild: discord.Guild) -> None:
+        self.guild = guild
+
+    @staticmethod
+    def _pick(raw: str, items: list, mention: str) -> tuple[int | None, str]:
+        want = str(raw).strip().lstrip("#@").strip()
+        m = re.fullmatch(rf"<{mention}(\d+)>", str(raw).strip())
+        if m is None and want.isdigit():
+            m = re.fullmatch(r"(\d+)", want)
+        if m:
+            wanted = int(m.group(1))
+            hit = next((i for i in items if i.id == wanted), None)
+            return (hit.id, "") if hit else (None, "那個不在這個伺服器裡")
+        low = want.casefold()
+        if not low:
+            return None, "沒說是哪一個"
+        exact = [i for i in items if i.name.casefold() == low]
+        if len(exact) == 1:
+            return exact[0].id, ""
+        near = [i for i in items if low in i.name.casefold()]
+        if len(near) == 1:
+            return near[0].id, ""
+        if len(near) > 1:
+            return None, "有好幾個對得上：" + "、".join(i.name for i in near[:5])
+        return None, f"找不到「{want}」"
+
+    def channel(self, raw: str) -> tuple[int | None, str]:
+        pool = [c for c in self.guild.text_channels]
+        return self._pick(raw, pool, "#")
+
+    def role(self, raw: str) -> tuple[int | None, str]:
+        pool = [r for r in self.guild.roles if not r.is_default()]
+        return self._pick(raw, pool, "@&")
+
+
+def _changes_embed(changes: list, author: discord.abc.User) -> discord.Embed:
+    embed = discord.Embed(
+        title="⚙️ 這樣改可以嗎？",
+        description="按下確認之前**還沒有改到任何東西**。",
+        color=0xFFB7C5)
+    warns = []
+    for c in changes:
+        embed.add_field(
+            name=c.knob.label,
+            value=f"`{c.before}` → **{c.after}**"
+                  + (f"\n-# {c.knob.note}" if c.knob.note else ""),
+            inline=False)
+        if c.knob.warn and c.knob.warn not in warns:
+            warns.append(c.knob.warn)
+    for w in warns:
+        embed.add_field(name="\u200b", value=w, inline=False)
+    embed.set_footer(text=f"{author.display_name} 要改的｜"
+                          f"{config.SETTINGS_NL_CONFIRM_TTL // 60} 分鐘內有效")
+    return embed
+
+
+class SettingsConfirmView(discord.ui.View):
+    """改設定之前的那一道確認。
+
+    **刻意不做成「講了就改」。** 設定影響的是整個伺服器裡的每一個人，
+    一句聽岔的話（「把表情關掉」到底是哪一個表情開關）不該直接生效。
+    多按一下的成本，比改錯了要查半天低得多。
+
+    不做持久化：重啟之後這張卡就按不動了，再講一次就好 ——
+    留一張能改設定的卡在頻道裡過夜，不值得。
+    """
+
+    def __init__(self, changes: list, guild_id: int, author_id: int) -> None:
+        super().__init__(timeout=config.SETTINGS_NL_CONFIRM_TTL)
+        self.changes = changes
+        self.guild_id = guild_id
+        self.author_id = author_id
+        self.msg: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "這是別人要改的設定喔 🌸", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.msg is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await self.msg.edit(
+                    content="-# 太久沒回應，這次就不改了。要改的話再跟我說一次 🌸",
+                    view=self)
+
+    @discord.ui.button(label="✅ 確認", style=discord.ButtonStyle.success)
+    async def confirm(self, _b: discord.ui.Button,
+                      interaction: discord.Interaction) -> None:
+        done = []
+        for c in self.changes:
+            try:
+                settings_nl.apply(c, self.guild_id, interaction.user.id)
+                done.append(c)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("🗣️ 寫入設定 %s 失敗：%s", c.knob.key, e)
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+
+        lines = [f"・**{c.knob.label}**：{c.before} → **{c.after}**" for c in done]
+        embed = discord.Embed(
+            title="✅ 改好了",
+            description="\n".join(lines) or "一個都沒改成功 🥲",
+            color=0x00CC66)
+        if any(c.knob.scope == "global" for c in done):
+            embed.set_footer(text="其中有全域設定，會影響奈奈待的每一個伺服器")
+        await interaction.response.edit_message(content=None, embed=embed, view=self)
+
+    @discord.ui.button(label="取消", style=discord.ButtonStyle.secondary)
+    async def cancel(self, _b: discord.ui.Button,
+                     interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.edit_message(
+            content="好，那就先不改 🌸", embed=None, view=self)
+
+
+async def handle_settings_talk(message: discord.Message, text: str) -> bool:
+    """管理員用講的改設定。真的接手了就回 True（這則不再走一般聊天）。
+
+    權限**在呼叫模型之前**就檢查完 —— 誰改得動設定不是模型判斷的事。
+    非管理員一律回 False，由呼叫端決定要不要提一句。
+    """
+    if not config.SETTINGS_NL_ENABLED or message.guild is None:
+        return False
+    if not settings_nl.looks_like(text):
+        return False
+    perms = getattr(message.author, "guild_permissions", None)
+    if not (perms and perms.administrator):
+        return False
+
+    try:
+        async with message.channel.typing():
+            intent = await settings_nl.read(text, message.guild.id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("🗣️ 判斷設定意圖失敗（當成一般聊天）：%s", e)
+        return False
+
+    if intent.ask:
+        await message.reply(f"🗣️ {intent.ask}", mention_author=False)
+        return True
+    if not intent.changes:
+        return False          # 只是在問、或根本不是在調設定 → 照常聊天
+
+    changes = settings_nl.plan(intent, message.guild.id, _GuildLookup(message.guild))
+    good = [c for c in changes if c.ok]
+    bad = [c for c in changes if not c.ok]
+
+    if not good:
+        why = "\n".join(f"・**{c.knob.label}**：{c.error}" for c in bad)
+        await message.reply(
+            f"這個我沒辦法照做 🥲\n{why}\n"
+            f"-# 也可以用 `/settings` 慢慢挑", mention_author=False)
+        return True
+
+    view = SettingsConfirmView(good, message.guild.id, message.author.id)
+    extra = ""
+    if bad:
+        extra = "\n-# 另外這幾個沒處理：" + "、".join(
+            f"{c.knob.label}（{c.error}）" for c in bad)
+    view.msg = await message.reply(content=extra or None,
+                                   embed=_changes_embed(good, message.author),
+                                   view=view, mention_author=False)
+    logger.info("🗣️ %s 想改 %s │ %s", message.author.display_name,
+                "、".join(c.knob.key for c in good), message.guild.name)
+    return True
+
+
 settings_group = bot.create_group("settings", "奈奈機器人設定 ⚙️")
 
 
@@ -6363,6 +6703,21 @@ async def settings_view(ctx: discord.ApplicationContext):
             f"\n• 自動科普: "
             f"{'✅ 啟用' if gconf.get(g, 'EXPLAIN_ENABLED') else '❌ 停用'}"
             f"{_mark('EXPLAIN_ENABLED')}"
+        ),
+        inline=False,
+    )
+
+    _dg = gconf.get(g, "DIGEST_CHANNEL_ID")
+    embed.add_field(
+        name="📰 每日匯報",
+        value=(
+            f"• 狀態: {'✅ 開啟' if digest.enabled(g) else '❌ 關閉'}"
+            f"{_mark('DIGEST_ENABLED')}\n"
+            f"• 貼到: {f'<#{_dg}>' if _dg else '❌ 未設定'}{_mark('DIGEST_CHANNEL_ID')}\n"
+            f"• 時間: 每天 {gconf.get(g, 'DIGEST_TIME')}{_mark('DIGEST_TIME')}"
+            f"｜週報 {digest.weekday_name(gconf.get(g, 'DIGEST_WEEKLY_DAY'))}"
+            f"{_mark('DIGEST_WEEKLY_DAY')}\n"
+            f"-# 只讀公開頻道；難過、爭執、私事不會寫進去"
         ),
         inline=False,
     )
@@ -7408,6 +7763,66 @@ async def deliver_reminders():
 
 @deliver_reminders.before_loop
 async def _before_reminders():
+    await bot.wait_until_ready()
+
+
+@tasks.loop(minutes=config.DIGEST_TICK_MINUTES)
+async def post_digests():
+    """到點了就把匯報貼出去。
+
+    每幾分鐘問一次「該發了沒」，而不是算出下一次再 sleep 到那時候 ——
+    設定隨時會被改（`/digest setup`、或是用講的），睡死的排程不會知道。
+
+    **週報優先。** 兩個同一天同一個時間時只發週報 ——
+    同一批內容寫兩次貼兩則，第二則沒有人會看。
+    """
+    if not config.DIGEST_ENABLED:
+        return
+    now = datetime.now()
+    for guild in bot.guilds:
+        try:
+            g = guild.id
+            if not digest.enabled(g):
+                continue
+            hhmm = digest.parse_time(gconf.get(g, "DIGEST_TIME"))
+            if hhmm is None:
+                continue
+
+            wd = int(gconf.get(g, "DIGEST_WEEKLY_DAY") or -1)
+            kind = None
+            if 0 <= wd <= 6 and digest.due(
+                    now, hhmm, digest.last_sent(g, digest.WEEKLY), weekday=wd):
+                kind = digest.WEEKLY
+            elif digest.due(now, hhmm, digest.last_sent(g, digest.DAILY)):
+                kind = digest.DAILY
+            if kind is None:
+                continue
+
+            cid = gconf.get(g, "DIGEST_CHANNEL_ID")
+            target = bot.get_channel(cid) if cid else None
+            if target is None:
+                logger.warning("📰 %s 的匯報頻道不見了（%s），這次跳過",
+                               guild.name, cid)
+                continue
+
+            # 先記起來再去寫。模型要跑一兩分鐘，這期間下一輪排程會再進來一次 ——
+            # 不先記的話同一則匯報會被寫兩遍貼兩次。
+            digest.mark_sent(g, kind, now.date().isoformat())
+            got = await digest.build(guild, kind)
+            if got.embed is None:
+                logger.info("📰 %s 的%s沒發：%s", guild.name,
+                            "週報" if kind == digest.WEEKLY else "日報", got.why)
+                continue
+            await target.send(embed=got.embed)
+            logger.info("📰 %s 的%s已貼到 #%s", guild.name,
+                        "週報" if kind == digest.WEEKLY else "日報", target.name)
+        except Exception as e:  # noqa: BLE001
+            # 一個伺服器出事不能拖垮其他伺服器的匯報
+            logger.warning("📰 %s 的匯報出錯（忽略）：%s", guild.name, e)
+
+
+@post_digests.before_loop
+async def _before_digests():
     await bot.wait_until_ready()
 
 

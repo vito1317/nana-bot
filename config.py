@@ -62,6 +62,8 @@ def save_settings(data: dict | None = None):
     current["TICKET_AI_CAN_TIMEOUT"] = TICKET_AI_CAN_TIMEOUT
     current["CHIME_ENABLED"] = CHIME_ENABLED
     current["EXPLAIN_ENABLED"] = EXPLAIN_ENABLED
+    current["DIGEST_ENABLED"] = DIGEST_ENABLED
+    current["SETTINGS_NL_ENABLED"] = SETTINGS_NL_ENABLED
 
     _SETTINGS_FILE.write_text(
         json.dumps(current, ensure_ascii=False, indent=2),
@@ -484,6 +486,179 @@ EXPLAIN_WRITE_PROMPT: str = """（系統提示：你人在 Discord 的一個頻�
 - 不要 @ 任何人、不要問「你還想知道什麼嗎」這種回收問句
 - 不要說「根據我的資料庫」「身為 AI」這類話
 - 語氣是朋友在旁邊補一句，不是老師在上課
+"""
+
+
+# ── 用講的改設定 ────────────────────────────────────────
+# 管理員直接跟她說「把自動科普關掉」就會改。紅線在 settings_nl.py。
+SETTINGS_NL_ENABLED: bool = _saved.get("SETTINGS_NL_ENABLED", True)
+# 一句話最多同時改幾個設定（一次講太多個，確認卡會長到看不完）
+SETTINGS_NL_MAX_CHANGES: int = int(os.getenv("SETTINGS_NL_MAX_CHANGES", "4"))
+SETTINGS_NL_MAX_INPUT: int = int(os.getenv("SETTINGS_NL_MAX_INPUT", "500"))
+SETTINGS_NL_MAX_TOKENS: int = int(os.getenv("SETTINGS_NL_MAX_TOKENS", "500"))
+# 確認卡多久沒按就失效（秒）。過期要重講一次 —— 比留著一張能改設定的卡好。
+SETTINGS_NL_CONFIRM_TTL: int = int(os.getenv("SETTINGS_NL_CONFIRM_TTL", "180"))
+
+SETTINGS_NL_PROMPT: str = """你在幫一個 Discord 機器人（奈奈）把管理員的一句話，
+對應到「要調哪一個設定、調成什麼值」。
+
+## 可以調的設定
+格式：`代號 ｜ 型別 ｜ 說明 ｜ 現在的值`
+
+{knobs}
+
+## 怎麼判斷
+- **只能用上面列出來的代號。** 清單裡沒有的東西就是不能調，不要自己發明代號。
+- 他講的是「功能的名字」而不是代號（「自動科普」「插話」「匯報」），
+  你的工作就是把它對到正確的代號。
+- 一句話可以同時調好幾個（「把插話跟科普都關掉」→ 兩筆）。
+- **他只是在問、沒有要改** → `changes` 給空陣列、`ask` 也留空。
+  例：「現在匯報是幾點？」「這個功能是幹嘛的？」
+- **聽得出他要改、但不確定改成什麼** → `changes` 空的，`ask` 寫要反問他什麼。
+  例：「匯報換個頻道」（沒說換到哪）→ ask: "要換到哪個頻道呢？"
+- **完全不是在講設定** → 兩個都留空。
+
+## 值要怎麼寫
+- bool → "開" 或 "關"
+- channel / role → 他講的那個名字就好（`#大廳`、`大廳`、`<#123>` 都可以），
+  **不要自己編 ID**，對應到真的頻道是程式的工作
+- channels → 名字的陣列
+- choice → 只能用說明裡列出來的那幾個選項
+- number → 數字
+- percent → 數字（50 代表 50%）
+- time → "HH:MM" 的 24 小時制（「晚上十點」→ "22:00"）
+- weekday → 0=星期一 … 6=星期日，不發就給 -1
+- lines → 字串陣列
+- ladder → 物件陣列 `[{{"points": 5, "action": "timeout", "minutes": 1440}}]`
+  （action 只能是 timeout／kick／ban；只有 timeout 要給 minutes）
+
+## 不確定就不要猜
+對應錯一個旋鈕，整個伺服器的行為就被改掉了。
+**寧可 ask 回去問，也不要賭一個像的。**
+兩個設定都說得通的時候（例如「關掉表情」可能是 REACTION_ENABLED
+也可能是 REACTION_FOLLOW_ENABLED）→ 用 ask 問他是哪一個。
+
+## 只回傳這個 JSON
+{{"changes": [{{"key": "代號", "value": "值"}}], "ask": ""}}
+
+【範例】
+輸入：把自動科普關掉
+輸出：{{"changes": [{{"key": "EXPLAIN_ENABLED", "value": "關"}}], "ask": ""}}
+
+輸入：每天晚上十點匯報到 #大廳
+輸出：{{"changes": [{{"key": "DIGEST_TIME", "value": "22:00"}}, {{"key": "DIGEST_CHANNEL_ID", "value": "大廳"}}, {{"key": "DIGEST_ENABLED", "value": "開"}}], "ask": ""}}
+
+輸入：累積 5 點就禁言一天
+輸出：{{"changes": [{{"key": "MOD_LADDER", "value": [{{"points": 5, "action": "timeout", "minutes": 1440}}]}}], "ask": ""}}
+
+輸入：警告改成 90 天失效
+輸出：{{"changes": [{{"key": "MOD_WARN_EXPIRE_DAYS", "value": 90}}], "ask": ""}}
+
+輸入：週報不要發了
+輸出：{{"changes": [{{"key": "DIGEST_WEEKLY_DAY", "value": -1}}], "ask": ""}}
+
+輸入：匯報換個頻道
+輸出：{{"changes": [], "ask": "要換到哪個頻道呢？"}}
+
+輸入：現在匯報設定是什麼
+輸出：{{"changes": [], "ask": ""}}
+
+輸入：今天天氣真好
+輸出：{{"changes": [], "ask": ""}}
+"""
+
+
+# ── 每日／每週匯報 ──────────────────────────────────────
+# 一天（或一週）結束時，回頭把公開頻道聊過的事整理成一則匯報。
+# 紅線在 digest.py 裡，這邊只放數字。
+DIGEST_ENABLED: bool = _saved.get("DIGEST_ENABLED", True)
+# 預設時間／週報星期（0=一 … 6=日）。每個伺服器可以自己改。
+DIGEST_TIME: str = os.getenv("DIGEST_TIME", "22:00")
+DIGEST_WEEKLY_DAY: int = int(os.getenv("DIGEST_WEEKLY_DAY", "6"))   # -1 = 不發週報
+DIGEST_CHANNEL_ID: int = 0          # 沒有全域預設：沒設頻道就等於沒開
+DIGEST_SOURCE_CHANNELS: list[int] = []   # 空 = 她讀得到的公開頻道裡最熱鬧的幾個
+# 排程每幾分鐘看一次「該發了沒」
+DIGEST_TICK_MINUTES: int = int(os.getenv("DIGEST_TICK_MINUTES", "5"))
+# 遲到超過這麼久就不發了，直接等明天 —— 半夜補一則「今天聊了什麼」沒有意義
+DIGEST_LATE_GRACE_MIN: int = int(os.getenv("DIGEST_LATE_GRACE_MIN", "120"))
+# 讀幾個頻道、每個頻道最多幾則
+DIGEST_MAX_CHANNELS: int = int(os.getenv("DIGEST_MAX_CHANNELS", "12"))
+DIGEST_PER_CHANNEL: int = int(os.getenv("DIGEST_PER_CHANNEL", "150"))
+DIGEST_PER_CHANNEL_WEEKLY: int = int(os.getenv("DIGEST_PER_CHANNEL_WEEKLY", "300"))
+# 太短的訊息（「哈」「+1」）沒有資訊量，不用進去佔額度
+DIGEST_MIN_LINE_CHARS: int = int(os.getenv("DIGEST_MIN_LINE_CHARS", "4"))
+DIGEST_LINE_MAX_CHARS: int = int(os.getenv("DIGEST_LINE_MAX_CHARS", "200"))
+DIGEST_MAX_CHARS: int = int(os.getenv("DIGEST_MAX_CHARS", "12000"))
+DIGEST_MAX_TOKENS: int = int(os.getenv("DIGEST_MAX_TOKENS", "1200"))
+# 低於這個數量就不發 —— 三個人講了五句話不叫「今天的事」
+DIGEST_MIN_MESSAGES: int = int(os.getenv("DIGEST_MIN_MESSAGES", "15"))
+DIGEST_MAX_TOPICS: int = int(os.getenv("DIGEST_MAX_TOPICS", "5"))
+DIGEST_MAX_NEWS: int = int(os.getenv("DIGEST_MAX_NEWS", "4"))
+# 連續幾個字跟原文一模一樣就算照抄（見 digest.quotes_source）。
+# 中文連續 14 個字完全相同，幾乎不可能是巧合。
+DIGEST_QUOTE_WINDOW: int = int(os.getenv("DIGEST_QUOTE_WINDOW", "14"))
+
+#: 送進模型**之前**就整則丟掉的內容。
+#:
+#: 這不是「提示詞叫它不要提」，是讓模型根本看不到 —— 看不到就不可能寫進去。
+#: 寧可誤殺：少總結一件事沒有人會發現，把一個人的難過貼到大廳收不回來。
+#: 含難過／自傷／衝突／處置／私事，以及 moderation 的字眼。
+DIGEST_SKIP_HINTS: tuple[str, ...] = (
+    # 情緒與求助 —— 這條線歸情緒支持，不歸匯報
+    "難過", "想哭", "哭了", "好累", "好痛苦", "撐不下去", "撐不住", "受不了",
+    "想死", "自殺", "自殘", "自傷", "割腕", "輕生", "不想活", "活不下去",
+    "憂鬱", "躁鬱", "恐慌", "焦慮", "發作", "崩潰", "心累", "低潮", "厭世",
+    "沒有人懂", "沒人在乎", "好孤單", "寂寞",
+    # 身心科／用藥／就醫 —— 別人的病歷不是匯報題材
+    "身心科", "精神科", "住院", "急診", "回診", "諮商", "心理師", "藥物",
+    "安眠藥", "抗憂鬱", "劑量", "吃藥", "病情", "確診",
+    # 衝突與處置 —— 那是 moderation 的事，匯報一個字都不提
+    "吵架", "翻臉", "鬧翻", "絕交", "檢舉", "舉發", "申訴", "警告", "禁言",
+    "被刪", "違規", "處分", "黑名單", "退群", "退出", "霸凌", "騷擾",
+    "幹你", "機掰", "白痴", "智障", "廢物", "去死",
+    # 私事 —— 他在頻道講不代表他想被整理成公告
+    "分手", "失戀", "被甩", "離婚", "外遇", "劈腿", "家暴",
+    "過世", "走了", "病危", "車禍", "喪", "告別式", "節哀",
+    "資遣", "裁員", "失業", "被開除", "沒錄取", "落榜", "被當", "延畢",
+    "負債", "欠錢", "借錢", "破產",
+)
+
+#: 寫匯報用的提示詞。輸出是 JSON，所以程式可以逐條檢查（照抄原文的會被拿掉）。
+DIGEST_PROMPT: str = """你是奈奈，一個 Discord 社群的夥伴。
+現在要把{span}大家在公開頻道聊的事，整理成一則給全伺服器看的簡短匯報。
+
+範圍：{range}｜{channels} 個頻道、{people} 個人、{lines} 則訊息
+
+## 這則匯報是寫給誰看的
+給「今天沒空上線、想知道錯過了什麼」的人看。所以要寫**聊了什麼**，
+不是**誰說了什麼**。
+
+## 絕對不要做的事
+- **不要引用任何人的原話。** 一個字都不要照抄 —— 用你自己的話描述那件事。
+- **不要寫任何人的心情、困擾、私事、健康狀況、感情狀況。**
+  就算你在對話裡看到了，也當作沒看到。這是社群匯報，不是觀察報告。
+- **不要提任何爭執、檢舉、處置、違規。** 那些有別的管道處理。
+- **不要評論任何人**（誰講得多、誰很活躍、誰沒出現）。
+- **不要編。** 對話裡沒有的事不要寫；不確定那件事是什麼就不要列。
+
+## 要寫什麼
+- `topics`：{max_topics} 個以內，**大家真的花時間聊的話題**。
+  title 是短標題（10 字內），detail 一兩句講那個話題後來聊到哪。
+  只有一兩句帶過的不算話題，不要湊數。
+- `good_news`：值得記一下的好事 —— 生日、考上了、完成了什麼、揪了什麼活動。
+  **只放正面的**。沒有就給空陣列，不要為了填而填。
+- `opening`：一句你自己的話當開場（例：「今天大家聊期末聊得滿熱烈的」）。
+  自然一點，不要「以下是今日摘要」這種公告腔。
+
+## 沒什麼好講的就說沒有
+東拼西湊出來的匯報比沒有匯報糟 —— 看的人會學到「這個東西不用看」。
+只是打招呼、閒聊兩句、或者內容零散到講不出主題 → `worth: false`。
+
+## 只回傳這個 JSON
+{{"worth": true/false,
+ "opening": "一句話",
+ "topics": [{{"title": "短標題", "detail": "一兩句"}}],
+ "good_news": ["一句話", ...]}}
 """
 
 
