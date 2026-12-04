@@ -512,6 +512,10 @@ POLL_TICK_MINUTES: int = int(os.getenv("POLL_TICK_MINUTES", "3"))
 # 到期之後等多久還沒看到 Discord 結算，就自己把它收掉（分鐘）。
 # Discord 的結算有時候會慢個幾分鐘，太早動手會拿到不準的票數。
 POLL_FINALIZE_GRACE_MIN: int = int(os.getenv("POLL_FINALIZE_GRACE_MIN", "10"))
+
+#: 每一輪最多盯幾個還沒收掉的投票（每個要一次 fetch_message）。
+#: 清單上只有掛了後續任務或設過席次的投票，正常不會多。
+POLL_WATCH_MAX: int = int(os.getenv("POLL_WATCH_MAX", "20"))
 # 「結束那個投票」時往回翻幾則訊息找
 POLL_SEARCH_BACK: int = int(os.getenv("POLL_SEARCH_BACK", "80"))
 # 一個人最多能代表幾位（「毛毛站兩位」）。設上限是因為這個數字會變成

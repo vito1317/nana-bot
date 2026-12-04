@@ -144,13 +144,15 @@ ck("不知道人數時不要瞎填",
 print("  ── 後續任務的待辦清單 ──")
 ends = datetime.now() - timedelta(minutes=1)
 polls.remember(77, 1, 2, 9, "週六去哪？", "去 {結果} 訂位", ends)
-ck("到期的撈得到", [r["message_id"] for r in polls.due()] == [77])
-ck("還沒到期的撈不到",
+ck("到期的撈得到", [r["message_id"] for r in polls.watchlist()] == [77])
+ck("**還沒到期的也要盯著**（投票可以被提前收掉）",
    (polls.remember(78, 1, 2, 9, "x", "y", datetime.now() + timedelta(hours=5))
-    or 78 not in [r["message_id"] for r in polls.due()]))
+    or 78 in [r["message_id"] for r in polls.watchlist()]))
 ck("tracked 查得到", polls.tracked(77) is not None)
 polls.settle(77, polls.DONE)
-ck("處理完就不會再撈到", 77 not in [r["message_id"] for r in polls.due()])
+ck("處理完就不會再撈到", 77 not in [r["message_id"] for r in polls.watchlist()])
+ck("清單有上限（每個都要一次 fetch_message）",
+   len(polls.watchlist(limit=1)) <= 1)
 polls.forget(78)
 ck("**投票被刪掉 → 後續任務一起取消**", polls.tracked(78) is None)
 

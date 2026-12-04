@@ -191,15 +191,21 @@ def tracked(message_id: int):
         return None
 
 
-def due(now: datetime | None = None) -> list[sqlite3.Row]:
-    """到期（或已經被提前結束）而還沒處理的後續任務。"""
-    now = now or datetime.now()
+def watchlist(limit: int | None = None) -> list[sqlite3.Row]:
+    """還沒處理掉的後續任務 —— **包含還沒到期的**。
+
+    不能只撈 `ends_at <= now`：投票可以被提前收掉（用講的、或在 Discord
+    介面上自己按結束），那一刻後續任務就該動了，不是等到原本的截止時間。
+    py-cord 2.8 沒有「投票結束」這個事件可以聽，所以只能每一輪自己去看。
+
+    清單很短 —— 只有掛了後續任務或設過席次的投票才會進來。
+    """
     try:
         with _connect() as c:
             return c.execute(
-                "SELECT * FROM followups WHERE status=? AND ends_at<=?"
-                " ORDER BY ends_at",
-                (PENDING, now.isoformat(timespec="seconds"))).fetchall()
+                "SELECT * FROM followups WHERE status=? ORDER BY ends_at"
+                " LIMIT ?",
+                (PENDING, int(limit or config.POLL_WATCH_MAX))).fetchall()
     except sqlite3.Error as e:
         logger.warning("讀投票的後續任務失敗：%s", e)
         return []

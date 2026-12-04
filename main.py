@@ -8276,12 +8276,13 @@ async def _before_digests():
 async def close_polls():
     """投票到期 → 公布結果 → 有掛後續任務就接著去做。
 
-    只看 `polls.due()` 那張小清單（掛了後續任務、或有人設過席次的投票），
-    不是去掃所有頻道的歷史。
+    只看 `polls.watchlist()` 那張小清單（掛了後續任務、或有人設過席次的
+    投票），不是去掃所有頻道的歷史。**還沒到期的也要看** —— 投票可以被
+    提前收掉，那一刻就該接著做事了。
     """
     if not config.POLL_ENABLED:
         return
-    for row in polls.due():
+    for row in polls.watchlist():
         mid = row["message_id"]
         try:
             channel = bot.get_channel(row["channel_id"])
@@ -8304,8 +8305,9 @@ async def close_polls():
             # has_ended() 沒有結果可看時會回 None —— **None 也算「還沒確定結束」**。
             # 當成已結束的話會拿到一張全零的票數，然後宣布「沒有人投票」。
             if poll.has_ended() is not True:
-                # Discord 還沒結算。給它一點時間，太久就自己收掉 ——
-                # 太早動手會拿到不準的票數
+                # 還沒結束，或 Discord 還沒結算完。給它一點時間，太久就自己
+                # 收掉 —— 太早動手會拿到不準的票數。
+                # （還沒到期的 late 是負的，所以會一直等，正是我們要的）
                 late = datetime.now() - datetime.fromisoformat(row["ends_at"])
                 if late.total_seconds() < config.POLL_FINALIZE_GRACE_MIN * 60:
                     continue
