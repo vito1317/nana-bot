@@ -21,6 +21,9 @@ guard_media/
 # npm 相依：package.json 和 lock 檔就夠了，1700 多個檔案不該進 repo
 activity/node_modules/
 
+# build.mjs 產生的進入點暫存
+activity/tmp/
+
 # 隨手丟進專案目錄的截圖。**這條很重要**：那些是 Discord 的畫面截圖，
 # 裡面有其他人的暱稱和聊天內容，而這個 repo 是公開的。
 Screenshot_*.jpg
