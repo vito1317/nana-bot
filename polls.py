@@ -556,7 +556,7 @@ PLACEHOLDER = re.compile(
     r"[{｛【\[]\s*(?:結果|投票結果|選項|得票|第一名|winner|result|option)\s*[}｝】\]]")
 
 #: 預覽卡上示範用的字樣（還不知道誰會贏的時候顯示這個）
-PLACEHOLDER_DEMO = "（票最高的那個）"
+PLACEHOLDER_DEMO = "投票結果"
 
 
 def has_placeholder(task: str) -> bool:
@@ -582,7 +582,7 @@ def fill(task: str, winner: str) -> str:
 
 
 def preview(task: str) -> str:
-    """預覽卡上顯示的樣子：佔位符換成「（票最高的那個）」。"""
+    """預覽卡上顯示的樣子：佔位符換成「投票結果」。"""
     return fill(task, PLACEHOLDER_DEMO) if has_placeholder(task) else task
 
 
