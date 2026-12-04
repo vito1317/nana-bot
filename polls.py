@@ -669,6 +669,34 @@ def preview(task: str) -> str:
     return fill(task, PLACEHOLDER_DEMO) if has_placeholder(task) else task
 
 
+_HINT_LEAD = re.compile(r"^\s*(幫我|我要|請你|請|麻煩|然後)+\s*")
+_HINT_GO = re.compile(r"^\s*(去|到|上|再去)+\s*")
+
+
+def search_hint(after: str) -> str:
+    """從「去鼎泰豐的官網訂位」挖出可以拿去搜的字：「鼎泰豐 官網訂位」。
+
+    **一定要給。** 不給的話 browser.py 只好拿整張工單去搜，
+    而工單是寫給模型看的一大段指示 —— 丟進搜尋引擎只會得到一堆垃圾。
+    """
+    t = PLACEHOLDER.sub(" ", after or "")
+    t = re.sub(r"[，,。.!！?？、「」（）()\n]+", " ", t)
+    t = _HINT_GO.sub("", _HINT_LEAD.sub("", t))
+    t = t.replace("的官網", " ").replace("的網站", " ")
+    t = t.replace("官方網站", "").replace("官網", "")
+    t = " ".join(t.split())
+    # **要搜的是「訂位連結」不是「官網」。** 很多店的訂位根本不在自己官網上
+    # （inline、EZTABLE、FunNow 這類外部系統），搜官網只會搜到首頁，
+    # 然後它就開始在首頁和它猜的 /reservation/ 之間來回跳。
+    for word, add in (("訂位", "線上訂位"), ("預約", "線上預約"),
+                      ("報名", "報名網址"), ("掛號", "線上掛號"),
+                      ("訂票", "訂票")):
+        if word in t:
+            t = t.replace(word, "").strip() + " " + add
+            break
+    return " ".join(t.split())[:60]
+
+
 def precheck_task(after: str, question: str, heads: int = 0) -> str:
     """**開投票之前**先去確認那件事做不做得成。
 
@@ -686,11 +714,16 @@ def precheck_task(after: str, question: str, heads: int = 0) -> str:
         f"（背景：他要開投票統計「{question}」，{head_line}。\n"
         f"　投票還沒開，所以**現在不是去訂的時候**。）\n\n"
         f"請照這個順序：\n"
-        f"1. **只要查有沒有位子／名額**。找官網上的訂位頁、空位表、"
-        f"可選日期都可以。\n"
-        f"2. **絕對不要送出任何表單、不要真的訂下去、不要填他的個人資料。**"
-        f"這一趟只是確認，人數都還沒出來。\n"
-        f"3. 查不到線上訂位的話就講「查不到線上訂位」，不要自己亂猜有沒有位。\n\n"
+        "1. **先用搜尋找到訂位的連結**，不要自己猜官網的網址。"
+        "很多店的訂位根本不在自己官網上（inline、EZTABLE、FunNow 這種"
+        "外部系統），猜 /reservation/ 這種路徑只會被踢回首頁，"
+        "然後你就會在首頁和那一頁之間來回跳。\n"
+        "2. 進到訂位頁之後**只要查有沒有位子／名額**，"
+        "看可選日期、空位表都可以。\n"
+        "3. **絕對不要送出任何表單、不要真的訂下去、不要填他的個人資料。**"
+        "這一趟只是確認，人數都還沒出來。\n"
+        "4. 搜了也找不到線上訂位的話就講「查不到線上訂位」，"
+        "不要自己亂猜有沒有位，也不要一直在同幾頁之間繞。\n\n"
         f"回報的時候講清楚：**那天那個時段到底有沒有位**、"
         f"最多可以訂幾位、有沒有什麼限制（低消、時限、要訂金）。"
     )
@@ -716,7 +749,9 @@ def task_with_result(task: str, winner: str, question: str,
         f"\n（背景：這是一場投票的結果。問的是「{question}」，"
         f"大家投出來的是「{winner}」{head_line}。就照這個結果去做。）\n"
         f"\n請照這個順序：\n"
-        f"1. **先查有沒有位子**（{people} 位）。還沒確定日期時間就先問他。\n"
+        f"1. **先用搜尋找到訂位連結**（不要猜官網路徑，很多店是用 inline、"
+        f"EZTABLE 這種外部系統），進去**先查有沒有位子**（{people} 位）。"
+        f"還沒確定日期時間就先問他。\n"
         + (f"2. 有位子 → 填資料。**他的資料在這裡，照抄就好**：\n{identity}\n"
            "　這裡沒有的欄位**問他本人**，絕對不要自己編一個。\n"
            if identity else

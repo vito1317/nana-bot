@@ -300,12 +300,17 @@ ck("模型知道開投票可以帶 people", "people 也要一起帶" in
 print("  ── 先查位子 → 問資料 → 才開投票 ──")
 pre = polls.precheck_task("去鼎泰豐的官網訂位", "12/19 去鼎泰豐？", 4)
 ck("**這一趟只准查**", "只要查有沒有位子" in pre)
+ck("**先用搜尋找訂位連結，不要猜官網路徑**",
+   "先用搜尋找到訂位的連結" in pre and "不要自己猜官網的網址" in pre)
+ck("講清楚為什麼不能猜（會被踢回首頁然後來回跳）",
+   "來回跳" in pre)
+ck("找不到就說找不到，不要在同幾頁繞", "不要一直在同幾頁之間繞" in pre)
 ck("不准送出、不准填個資、不准真的訂",
    "不要送出任何表單" in pre and "不要填他的個人資料" in pre)
 ck("查不到就說查不到，不要猜", "不要自己亂猜" in pre)
 ck("先講好的人數要帶進去（但說清楚只是估）",
    "4 位" in pre and "實際人數要等投票結果" in pre)
-ck("有後續任務才先查", "if self.sp.after:" in main)
+ck("有後續任務才先查", "if self.sp.after and not polls.has_placeholder" in main)
 ck("**查的過程公開在頻道跑**（不是私訊）",
    "dest = view.channel" in main and "run_browse_task(dest" in main)
 ck("沒位就不開投票", "投票我先**沒有開**" in main)
@@ -355,6 +360,32 @@ ck("缺資料要私訊問，不要在頻道問", "**私訊**問他" in pub)
 ck("私訊跑的時候不用加這段",
    "不要在回報裡把它們念出來" not in
    polls.task_with_result("訂位", "A", "去哪", 2, "電話：09xx"))
+
+print("  ── 丟給搜尋引擎的字 ──")
+ck("**不要拿整張工單去搜**", "search_hint=polls.search_hint" in main)
+ck("**搜的是訂位連結不是官網**",
+   polls.search_hint("去鼎泰豐的官網訂位") == "鼎泰豐 線上訂位")
+ck("掛號、報名也認得",
+   polls.search_hint("去台大醫院掛號") == "台大醫院 線上掛號")
+ck("「幫我」「去」這種開頭要刮掉",
+   polls.search_hint("幫我去海底撈的官網訂位").startswith("海底撈"))
+ck("「官網」兩個字要刮掉（搜它只會搜到首頁）",
+   "官網" not in polls.search_hint("到某某官方網站訂位"))
+ck("不會長到爆", len(polls.search_hint("去" + "長" * 200 + "的官網訂位")) <= 60)
+ck("**還不知道要查哪一家就不先查**",
+   "if self.sp.after and not polls.has_placeholder(self.sp.after):" in main)
+ck("訂位那趟也要給關鍵字", "hint=polls.search_hint(polls.fill(" in main)
+ck("訂位工單也叫它先搜連結",
+   "先用搜尋找到訂位連結" in polls.task_with_result("訂位", "A", "去哪", 2))
+
+print("  ── 來回跳要停手 ──")
+br = (ROOT / "browser.py").read_text()
+ck("**撞牆偵測擋不到來回跳**，所以要記來過幾次", "self._seen" in br)
+ck("在同一頁捲來捲去不算重訪", "if not same_page and here:" in br)
+ck("超過上限就停，不要跳到天荒地老",
+   "config.BROWSER_REVISIT_LIMIT" in br and 'status="blocked"' in br)
+ck("還沒到上限先提醒模型換做法", "你已經來過第" in br)
+ck("網址的 #錨點不算不同頁", 'split("#")[0]' in br)
 
 # ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
 wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)

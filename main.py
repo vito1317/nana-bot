@@ -6062,7 +6062,11 @@ class PollConfirmView(discord.ui.View):
 
         # **有後續任務的話，先去查有沒有位子再說。**
         # 那天根本訂不到的話，叫一千個人投票是白費工 —— 投完也只能回來講沒位。
-        if self.sp.after:
+        #
+        # 但 after 裡還有 {結果} 的話就**不先查** —— 那代表要去哪一家是
+        # 這場投票要決定的事，現在根本不知道要查誰。那種投票照常開，
+        # 查位子留到收盤後當第一步做（工單本來就是那樣寫的）。
+        if self.sp.after and not polls.has_placeholder(self.sp.after):
             await interaction.response.edit_message(
                 content="🔎 好，我**先去查有沒有位子**，查完私訊你。\n"
                         "-# 有位子才開投票，順便先問你訂位要填的資料，"
@@ -6251,9 +6255,12 @@ async def _poll_precheck(view: "PollConfirmView", user) -> None:
             f"「{polls.preview(sp.after)}」現在有沒有位子。\n"
             f"-# 這一趟**只查不訂** —— 人數要等投票結果才知道。")
 
-    result = await run_browse_task(dest, user.id,
-                                   polls.precheck_task(sp.after, sp.question,
-                                                       view.heads))
+    result = await run_browse_task(
+        dest, user.id,
+        polls.precheck_task(sp.after, sp.question, view.heads),
+        # **一定要給。** 不給的話 browser.py 會拿整張工單去搜，
+        # 而工單是寫給模型看的一大段指示，丟進搜尋引擎只有垃圾
+        search_hint=polls.search_hint(sp.after))
     verdict, why = await _read_precheck(result)
     logger.info("🔎 查位子 │ 投票「%s」 │ %s（%s）", sp.question[:30], verdict, why)
 
@@ -8656,7 +8663,8 @@ async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
             polls.task_with_result(task, winner, msg.poll.question.text, heads,
                                    identity, public=True),
             winner=winner, heads=heads, mid=mid, secret=True,
-            redact=tuple(identity.splitlines())))
+            redact=tuple(identity.splitlines()),
+            hint=polls.search_hint(polls.fill(task, winner))))
         return
 
     dm = None
@@ -8681,14 +8689,16 @@ async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
     asyncio.create_task(_run_poll_followup(
         dm, opener_id,
         polls.task_with_result(task, winner, msg.poll.question.text, heads),
-        winner=winner, heads=heads, mid=mid))
+        winner=winner, heads=heads, mid=mid,
+        hint=polls.search_hint(polls.fill(task, winner))))
     logger.info("🗳️ 投票 #%d 收盤 → %s（%d 位），後續任務已在私訊開跑",
                 mid, winner, heads)
 
 
 async def _run_poll_followup(dm, opener_id: int, task: str, *,
                              winner: str, heads: int, mid: int = 0,
-                             secret: bool = False, redact: tuple = ()) -> None:
+                             secret: bool = False, redact: tuple = (),
+                             hint: str = "") -> None:
     """跑投票的後續任務，**不管成不成功都要回報下令的人**。
 
     `run_browse_task` 本來就會把結果送回來，但它自己整個掛掉的時候不會 ——
@@ -8698,7 +8708,7 @@ async def _run_poll_followup(dm, opener_id: int, task: str, *,
     try:
         # task 裡有他的姓名電話時一定要帶 secret —— 不然會進 log、進對話歷史
         await run_browse_task(
-            dm, opener_id, task, redact=redact,
+            dm, opener_id, task, redact=redact, search_hint=hint,
             secret=f"（去處理「{winner}」的訂位，內容裡有他的個資所以不記）"
             if secret else "")
     except Exception as e:  # noqa: BLE001

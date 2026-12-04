@@ -1212,6 +1212,10 @@ BROWSER_PAGE_TEXT_CHARS: int = int(os.getenv("BROWSER_PAGE_TEXT_CHARS", "1500"))
 # 同一個動作連續做幾次、畫面都沒變 → 判定撞牆，停手
 BROWSER_STUCK_LIMIT: int = int(os.getenv("BROWSER_STUCK_LIMIT", "3"))
 
+#: 同一個網址最多來幾次。撞牆偵測比的是「畫面有沒有變」，擋不到 A→B→A→B
+#: 這種來回跳 —— 每一步畫面都真的變了，於是它可以跳到天荒地老。
+BROWSER_REVISIT_LIMIT: int = int(os.getenv("BROWSER_REVISIT_LIMIT", "3"))
+
 # 使用者沒給網址時的起點：直接用任務內容去搜。
 # 不設起點的話它會停在 about:blank —— 一個沒有任何元素的空白頁，
 # 模型只能憑空猜網址，很容易繞半天。用搜尋結果頁當起點它就有連結可以點。

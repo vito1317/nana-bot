@@ -367,6 +367,10 @@ class Session:
         self.private_channel = False
         # 同一個動作重複了幾次而畫面沒變（撞牆偵測，見 _stuck_key）
         self._stuck: dict[str, int] = {}
+        # 每個網址來過幾次。**撞牆偵測擋不到來回跳** —— A→B→A→B 每一步
+        # 畫面都真的變了，_stuck 每次都被清掉，於是它可以跳到天荒地老。
+        # （實測：鼎泰豐首頁 ↔ /reservation/，訂位頁是 JS 擋的，一進去就被踢回首頁）
+        self._seen: dict[str, int] = {}
         # 使用者按了「一律允許」→ 之後的送出不再一個一個問。
         # **只影響「要不要按下去」這件事**：缺資料還是會停下來問他（kind == "ask"），
         # 個資不能自己編、內網不能去這些紅線也都還在。
@@ -1172,6 +1176,29 @@ class Session:
                 self._stuck[key] = self._stuck.get(key, 0) + 1
             else:
                 self._stuck.clear()
+
+            # 來回跳偵測。只有真的換了網址才記一筆 —— 在同一頁捲來捲去
+            # 不該被算成重訪。
+            here = (self._page.url or "").split("#")[0]
+            if not same_page and here:
+                self._seen[here] = self._seen.get(here, 0) + 1
+                been = self._seen[here]
+                if been > config.BROWSER_REVISIT_LIMIT:
+                    logger.info("🖥️ 在同幾個網址之間跳了 %d 次，停手：%s",
+                                been, here[:80])
+                    return Result(
+                        status="blocked", url=self._page.url,
+                        shot=await self._shot(), steps=self.steps,
+                        plan=list(self.plan), plan_at=self.plan_at,
+                        sensitive=self.sensitive, page_text=self.last_text,
+                        summary=(
+                            f"我在這幾頁之間繞了 {been} 次就是進不去："
+                            f"{'、'.join(list(self._seen)[-3:])}。"
+                            f"看起來那一頁點進去會被踢回來（常見於要登入、"
+                            f"要 App、或整頁是 JS 擋的訂位系統）。"
+                            f"再繞下去只是白費工，所以停下來跟你說一聲。"))
+                if been >= 2:
+                    detail += f"（這個網址你已經來過第 {been} 次了，換個做法）"
 
             hits = self._stuck.get(key, 0)
             if hits >= config.BROWSER_STUCK_LIMIT:
