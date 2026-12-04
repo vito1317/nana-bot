@@ -35,10 +35,13 @@ import activity
 import audio_sink
 import attachments
 import browser
+import chime
 import config
+import explain
 import guild_config as gconf
 import llm_client
 import agent
+import guard
 import memory
 import moderation
 import reactions
@@ -126,6 +129,20 @@ async def on_ready():
         bot.add_view(moderation.CaseView())
         moderation.on_answer(_case_answer_arrived)
         moderation.on_uphold(_case_upheld)
+        bot.add_view(moderation.SettleView())
+        bot.add_view(moderation.AcceptView())
+        moderation.on_settle(_settle_step, _settled)
+        bot.add_view(moderation.AppealStaffView())
+        bot.add_view(AppealButton())
+        bot.add_view(AppealAddWitnessView())
+        moderation.on_appeal_done(_appeal_done)
+        tickets.on_case_lines(moderation.list_lines)
+        bot.add_view(guard.NoticeView())
+        bot.add_view(guard.StaffView())
+        bot.add_view(guard.VoteView())
+        guard.on_appeal(_guard_appeal)
+        guard.on_staff(_guard_staff_done)
+        guard.on_vote(_guard_vote_cast)
         _persistent_views_registered = True
     logger.info("   已連接 %d 個伺服器", len(bot.guilds))
     logger.info("   觸發關鍵字: %s", ", ".join(config.TRIGGER_KEYWORDS))
@@ -182,6 +199,8 @@ async def on_ready():
     await _bootstrap_guild_settings()
 
     bot.loop.create_task(_resume_stranded_tickets())
+    bot.loop.create_task(_repost_orphan_cases())
+    bot.loop.create_task(_case_sweeper())
 
     activity.register("resume", _activity_resume)
     activity.register("start_task", _activity_start_task)
@@ -313,8 +332,11 @@ async def on_message(message: discord.Message):
         try:
             if await handle_case_dm(message):
                 return
+            # 沒有在回問話 → 看看是不是在申訴（他多半不知道有 /appeal）
+            if await handle_appeal_dm(message):
+                return
         except Exception as e:  # noqa: BLE001
-            logger.warning("收舉發說法失敗：%s", e)
+            logger.warning("收舉發說法／申訴失敗：%s", e)
 
     # 不在白名單的伺服器一律不理（on_guild_join 通常已經讓她退出了，
     # 這裡是第二道 —— 白名單是在她已經待著的時候才被撤銷的話，要立刻停止回應）
@@ -348,26 +370,19 @@ async def on_message(message: discord.Message):
     #
     # 不接的話奈奈會用閒聊的口吻回他，而且這些話不會進到單的紀錄裡 ——
     # 事後管理員翻這張單會看到一段斷掉的對話。
-    if gconf.get(getattr(message.guild, "id", None), "TICKET_ENABLED") \
-            and isinstance(message.channel, discord.Thread):
+    if isinstance(message.channel, discord.Thread):
         try:
-            if await handle_ticket_thread(message):
+            if gconf.get(getattr(message.guild, "id", None), "TICKET_ENABLED") \
+                    and await handle_ticket_thread(message):
+                return
+            if config.MOD_ENABLED and await handle_case_thread(message):
                 return
         except Exception as e:  # noqa: BLE001
             logger.warning("🎫 討論串回覆失敗：%s", e)
 
-    # 把訊息「轉發」給奈奈 → 直接拿那一則開單。
-    #
-    # 這條路比 /ticket open 準：轉發帶著原訊息的 reference，不用猜是哪一則。
-    # 放在這裡（回覆流程之前）是因為轉發過來的訊息通常沒有文字，
-    # 走一般對話流程她只會說「我看不懂你想說什麼」。
-    if gconf.get(getattr(message.guild, "id", None), "TICKET_ENABLED") \
-            and tickets.forwarded_from(message) is not None:
-        try:
-            if await handle_forwarded_report(message):
-                return
-        except Exception as e:  # noqa: BLE001
-            logger.warning("🎫 轉發開單失敗：%s", e)
+    # 轉發**只在客服單的討論串裡**才有特別意義（見 handle_ticket_thread：
+    # 那是在指認「我說的就是這一則」）。以前任何頻道的任何轉發都會開一張單 ——
+    # 大家在頻道裡互相轉迷因、轉公告，一則轉發換一張客服單。
 
     # 「以後不要用 😅 這個表情」這種話要真的被記下來。
     #
@@ -861,13 +876,15 @@ class Progress:
 
 
 async def schedule_auto_checkin(user_id: int, user_name: str, channel_id: int,
-                                intensity: int, trigger_text: str) -> None:
+                                intensity: int, trigger_text: str,
+                                guild_id: int | None = None) -> None:
     """情緒訊號 → 排一次事後追蹤關心，時間挑他平常會在線的時段。
 
     這裡只負責「排」，真正要不要送由投遞時的治理閘門再判斷一次 ——
     因為從現在到那個時間之間，他可能已經自己回來聊了。
     """
-    if not (config.AGENT_ENABLED and config.AUTO_CHECKIN_ENABLED):
+    # 主動關心按伺服器開關 —— 有些社群不希望機器人自己跑去找人
+    if not (config.AGENT_ENABLED and gconf.get(guild_id, "AUTO_CHECKIN_ENABLED")):
         return
     if intensity < config.AUTO_CHECKIN_MIN_INTENSITY:
         return
@@ -1379,13 +1396,56 @@ async def handle_emotion_detection(message: discord.Message):
         return
 
     user_name = message.author.display_name
+    # 版規判斷**搭這一次的便車**（這個專案的慣例：同一則訊息只打一次模型）。
+    # guard_system 回空字串就代表這則不用判，那一次呼叫維持原樣。
+    guard_sys, guard_imgs = "", []
+    try:
+        guard_sys = await guard.guard_system(message)
+        if guard_sys:
+            guard_imgs = await guard.guard_images(message)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("🛡️ 組版規判斷失敗（忽略）：%s", e)
+
+    # 「要不要跟著加入這個話題」也搭同一次的便車（見 chime.py）。
+    # 冷卻沒過、負面字眼、她剛講過話 → 回空字串，那一次呼叫維持原樣。
+    chime_sys = ""
+    try:
+        chime_sys = await chime.chime_system(message)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("🎈 組加入話題判斷失敗（忽略）：%s", e)
+
+    # 「這則需不需要補一段說明」同理（見 explain.py）。
+    explain_sys = ""
+    try:
+        explain_sys = await explain.explain_system(message)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("🔍 組科普判斷失敗（忽略）：%s", e)
+
+    # 圖片只收一次，兩邊共用 —— 版規要看藥板照片，科普要看截圖裡的公式
+    if not guard_imgs and explain_sys and message.attachments:
+        try:
+            guard_imgs = await explain.images(message)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("🔍 讀圖片失敗（忽略）：%s", e)
+
     emotion_result = await llm_client.detect_emotion(
         f"[{user_name}] 說：{content}",
         # 讓它知道最近已經給過這個人哪些表情，別一直重複同一個
         extra_system=reactions.avoid_hint(message.author.id),
+        guard_system=guard_sys,
+        chime_system=chime_sys,
+        explain_system=explain_sys,
+        images=guard_imgs,
     )
     if not emotion_result:
         return
+
+    # 版規那塊（判不出來就什麼都不做）
+    if guard_sys:
+        try:
+            await handle_guard(message, guard.read_verdict(emotion_result))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🛡️ 版規處置失敗：%s", e)
 
     needs_support = emotion_result.get("needs_support", False)
     intensity = emotion_result.get("intensity", 1)
@@ -1413,6 +1473,14 @@ async def handle_emotion_detection(message: discord.Message):
         content[:60],
     )
 
+    # ── 偶爾加入話題／自動科普 ──
+    # 放背景跑，不擋下面的關懷回覆。**兩者互斥** —— 同一則訊息不會又祝賀
+    # 又上課；要不要真的講話由各自的 approve 把關（負面情緒、needs_support、
+    # is_danger 一律不講）。
+    if chime_sys or explain_sys:
+        asyncio.create_task(handle_sidenote(
+            message, emotion_result, chime_sys, explain_sys, guard_imgs))
+
     # ── 危險訊息：立即警告（不受冷卻限制）──
     if is_danger:
         await send_danger_alert(message, emotion, intensity, reason)
@@ -1424,6 +1492,7 @@ async def handle_emotion_detection(message: discord.Message):
         await schedule_auto_checkin(
             message.author.id, message.author.display_name,
             message.channel.id, intensity, content,
+            guild_id=getattr(message.guild, "id", None),
         )
 
     # ── 情緒支持回覆 ──
@@ -1457,6 +1526,108 @@ async def handle_emotion_detection(message: discord.Message):
         else:
             await send_long_message(message.channel, response)
         logger.info("💛 已主動關懷 %s", message.author.display_name)
+
+
+# ═══════════════════════════════════════════════════════
+# 偶爾加入話題 🎈
+# ═══════════════════════════════════════════════════════
+
+
+async def handle_sidenote(message: discord.Message, emotion_result: dict,
+                          chime_sys: str, explain_sys: str,
+                          imgs: list[str] | None = None):
+    """她要不要自己講一句 —— 加入話題，或補一段科普。
+
+    **兩者互斥，而且加入話題優先。** 同一則訊息不可能又祝賀又上課；
+    真要選的話，氣氛對的時候湊一句比補知識重要（而且科普那條的冷卻比較短，
+    這次沒講到下一題還有機會）。
+    """
+    spoke = False
+    if chime_sys:
+        spoke = await handle_chime(message, emotion_result)
+    if explain_sys and not spoke:
+        await handle_explain(message, emotion_result, imgs)
+
+
+async def handle_explain(message: discord.Message, emotion_result: dict,
+                         imgs: list[str] | None = None) -> bool:
+    """有人問了問題／提到知識點 → 自己補一段說明。
+
+    判斷（含「這題我有沒有把握」）已經在情緒偵測那一次做完了。
+    這裡做三件事：程式把關 → 沒把握先上網查 → 把那段寫出來貼上去。
+    """
+    try:
+        verdict = explain.read_verdict(emotion_result)
+        allowed = explain.approve(message, verdict, emotion_result)
+        if not allowed.ok:
+            if verdict is not None and verdict.worth:
+                logger.info("🔍 想補充但沒讓她講：%s │ %s",
+                            allowed.why, (verdict.topic or "")[:40])
+            return False
+
+        verdict.images = list(imgs or [])
+        # 模型自己說沒把握 → 先查過再寫（查不到就照常用自己知道的講）
+        source_block = await explain.sources(verdict)
+
+        async with message.channel.typing():
+            note = await explain.write_note(message, verdict, source_block)
+        if not note:
+            explain.release(message)
+            logger.debug("🔍 寫不出補充內容，放棄")
+            return False
+
+        await send_long_message(message.channel, note, reference=message)
+        logger.info("🔍 自動科普 │ %s │ %s（%.0f%%%s）│ %d 字",
+                    getattr(message.channel, "name", "?"),
+                    verdict.topic, verdict.confidence * 100,
+                    "，查過資料" if source_block else "", len(note))
+        return True
+    except discord.HTTPException as e:
+        explain.release(message)
+        logger.warning("🔍 科普送出失敗：%s", e)
+    except Exception as e:  # noqa: BLE001
+        explain.release(message)
+        logger.warning("🔍 自動科普失敗（忽略）：%s", e)
+    return False
+
+
+async def handle_chime(message: discord.Message, emotion_result: dict) -> bool:
+    """沒人叫她，但大家正在為一件事高興 → 跟著說一句。
+
+    判斷已經在情緒偵測那一次做完了（同一則訊息只打一次模型），這裡只負責
+    「程式這關過不過」以及「真的要講的話，把那句話寫出來」。
+
+    任何例外都只留 log —— 插話是加分項，絕對不能影響她的本業。
+    """
+    try:
+        verdict = chime.read_verdict(emotion_result)
+        allowed = chime.approve(message, verdict, emotion_result)
+        if not allowed.ok:
+            if verdict is not None and verdict.join:
+                logger.info("🎈 想加入但沒讓她講：%s │ %s",
+                            allowed.why, (message.content or "")[:40])
+            return False
+
+        # 到這裡才會第二次打模型 —— 以預設的冷卻來算，一個頻道一天最多 4 次
+        line = await chime.write_line(message, verdict)
+        if not line:
+            chime.release(message)      # 沒寫出東西就把名額還回去
+            logger.debug("🎈 寫不出要說的那句，放棄")
+            return False
+
+        await message.channel.send(
+            line, allowed_mentions=discord.AllowedMentions.none())
+        logger.info("🎈 加入話題 │ %s │ %s（%.0f%%）│ %s",
+                    getattr(message.channel, "name", "?"),
+                    verdict.kind, verdict.confidence * 100, line)
+        return True
+    except discord.HTTPException as e:
+        chime.release(message)
+        logger.warning("🎈 插話送出失敗：%s", e)
+    except Exception as e:  # noqa: BLE001
+        chime.release(message)
+        logger.warning("🎈 加入話題失敗（忽略）：%s", e)
+    return False
 
 
 # ═══════════════════════════════════════════════════════
@@ -1750,6 +1921,23 @@ async def slash_checkin_status(
 ticket_group = bot.create_group("ticket", "找奈奈處理事情 🎫")
 
 
+async def _repost_orphan_cases() -> None:
+    """把「建了但沒貼到管理頻道」的舉發補貼上去。
+
+    卡片是案子建完之後才貼的，中間出錯（或重啟）就會留下一件**沒有人看得到**
+    的舉發 —— 當事人已經被私訊問話了，管理員那邊卻完全不知道有這件事。
+    """
+    for guild in bot.guilds:
+        try:
+            for case in moderation.open_cases(guild.id, limit=20):
+                if case.staff_message_id:
+                    continue
+                await moderation.post_case(bot, case)
+                logger.info("🚩 #%d 補貼管理頻道（先前沒貼成）", case.id)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("補貼舉發卡片失敗（忽略）：%s", e)
+
+
 async def _resume_stranded_tickets() -> None:
     """接回「開了單卻沒有下文」的單（多半是中途重啟）。
 
@@ -1972,7 +2160,7 @@ async def _run_ticket(ticket: tickets.Ticket, *, reporter, target, respond,
     if outcome.needs_target:
         text += ("\n\n**要我直接處理那則訊息的話，讓我看到它：**\n"
                  "• 右鍵（手機長按）那則訊息 → 應用程式 → 「回報這則訊息」\n"
-                 "• 或把那則訊息**轉發**給我\n"
+                 "• 或把它**轉發到這張單的討論串裡**\n"
                  "-# 貼截圖沒辦法喔 —— 我刪不了圖片裡的訊息。")
 
     # 還要繼續談的話開一個私密討論串，讓當事人和管理員可以來回。
@@ -2006,10 +2194,9 @@ async def handle_ticket_thread(message: discord.Message) -> bool:
 
     # 在討論串裡「轉發」一則訊息 → 那就是他要指的那一則，綁上去再重跑判斷。
     #
-    # 這條一定要在這裡處理：奈奈在找不到目標時會回「把那則訊息轉發給我」，
-    # 而使用者最自然的動作就是**在這個討論串裡**轉發。但討論串的處理排在
-    # 轉發偵測之前，不特別接的話那則轉發會被當成普通留言吃掉 ——
-    # 她要人做的事，她自己接不住（實測單 #8 就是這樣）。
+    # 這條一定要在這裡處理：奈奈在找不到目標時會叫他「把那則訊息轉發到這個串裡」，
+    # 而**只有這裡**認得那個動作 —— 一般頻道的轉發是他們彼此在轉東西，
+    # 不是在檢舉（早期版本每一則轉發都開一張單，頻道很快就被洗掉）。
     forwarded = await tickets.resolve_forward(bot, message)
     if forwarded is not None:
         if forwarded.author.id == ticket.user_id:
@@ -2061,56 +2248,6 @@ async def handle_ticket_thread(message: discord.Message) -> bool:
     return True
 
 
-async def handle_forwarded_report(message: discord.Message) -> bool:
-    """有人把某則訊息轉發給奈奈 —— 當成檢舉來處理。
-
-    轉發的好處是「是哪一則」完全確定（reference 指得清清楚楚），不需要猜，
-    所以這條路不用再叫他確認一次。但**還是要問他發生什麼事**：
-    只有原文沒有前因後果的話，AI 判不準，而判不準的代價是誤刪別人的發言。
-    """
-    original = await tickets.resolve_forward(bot, message)
-
-    if original is None:
-        await message.reply(
-            "我看到你轉了一則訊息過來，但抓不到原本那一則（可能已經被刪了，"
-            "或我看不到那個頻道）。你可以直接跟我說發生什麼事 🌸",
-            mention_author=False)
-        return True
-
-    if original.author.id == message.author.id:
-        await message.reply("那是你自己的訊息喔 —— 想刪的話直接刪就好 🌸",
-                            mention_author=False)
-        return True
-
-    note = (message.content or "").strip()
-
-    ticket = tickets.create(
-        user_id=message.author.id, user_name=message.author.display_name,
-        subject=note or "（轉發了一則訊息，還沒說明原因）",
-        guild_id=getattr(original.guild, "id", None),
-        channel_id=original.channel.id,
-        target_message_id=original.id,
-        target_user_id=original.author.id,
-        target_user_name=original.author.display_name,
-    )
-
-    # 沒說原因就先問，不要直接拿去判斷
-    if not note:
-        tickets.set_status(ticket.id, tickets.WAITING)
-        await message.reply(
-            f"收到了，這是 **{original.author.display_name}** 的訊息。\n"
-            f"可以跟我說一下發生什麼事嗎？（用 `/ticket open` 說明，或直接在這裡打給我）\n"
-            f"-# 我需要知道你覺得哪裡有問題才判斷得準 🌸",
-            mention_author=False)
-        return True
-
-    await _run_ticket(
-        ticket, reporter=message.author, target=original,
-        respond=lambda t: message.reply(t, mention_author=False),
-        thread_parent=original.channel)
-    return True
-
-
 async def _attach_target(ticket: tickets.Ticket, message: discord.Message) -> None:
     """把一張已經開好的單綁到某則訊息上。"""
     with tickets._connect() as c:
@@ -2151,7 +2288,97 @@ async def _ticket_gate(user, detail: str, respond, *, guild_id: int | None = Non
     return False
 
 
-async def _open_general_ticket(*, user, guild, channel, detail: str, respond, followup) -> None:
+async def _maybe_report(*, user, guild, channel, detail: str,
+                        respond, followup) -> bool:
+    """開單的內容看起來是在舉發某個人 → 改走舉發流程。回傳是否接手了。
+
+    刻意不打模型：這只是「要走哪條路」，而且兩條路的入口都在同一顆按鈕上，
+    判斷錯的話使用者一眼就看得出來（她會問「你是要舉發他嗎」）。
+    真正需要判斷的是後面那一層 —— 那裡才問模型。
+    """
+    if guild is None or not gconf.get(guild.id, "MOD_ENABLED"):
+        return False
+    if not tickets.looks_like_report(detail):
+        return False          # 連像都不像 → 不用花一次模型呼叫
+
+    # **由模型判斷在講誰。** 字串比對永遠會漏：使用者打的是綽號、名字的一小段、
+    # 或把字拆開寫（「蛤」對上顯示名稱「虫合」）。模型看得到最近在這個頻道
+    # 講過話的人，認得出那是同一個人；比對不到時它也會說不知道。
+    guesses, victim, _is_report, ai_witnesses = await moderation.find_parties_ai(
+        guild, channel, detail, user)
+    if not guesses:
+        return False          # 認不出是誰 → 當成一般的單（她還會去找候選訊息）
+
+    if len(guesses) == 1 and guesses[0].sure:
+        await _start_case(
+            guild=guild, reporter=user, target=guesses[0].member, victim=victim,
+            subject=detail, witnesses=[],
+            channel_id=getattr(channel, "id", None), respond=respond)
+        return True
+
+    names = "、".join(_who(g.member) for g in guesses[:4])
+    await followup(
+        content=(f"你這件事是要**舉發 {names}** 嗎？🚩\n"
+                 f"-# {guesses[0].why}。舉發的話我會分別私訊他和證人問說法；"
+                 f"選「只是問問題」的話就當成一般的客服單。"),
+        view=ReportOrTicketView(user=user, guild=guild, channel=channel,
+                                detail=detail, guesses=guesses, victim=victim,
+                                witnesses=ai_witnesses))
+    return True
+
+
+class ReportOrTicketView(discord.ui.View):
+    """「你是要舉發他，還是只是問問題？」
+
+    這顆確認不能省：舉發會讓對方收到私訊，而猜到人只是靠名字比對。
+    但兩個選項都給得很明白，按哪個都只要一下。
+    """
+
+    def __init__(self, *, user, guild, channel, detail: str, guesses: list,
+                 victim=None, witnesses: list | None = None) -> None:
+        super().__init__(timeout=300)
+        self.user, self.guild, self.channel = user, guild, channel
+        self.detail = detail
+        self.victim = victim
+        self.witnesses_hint = witnesses or []
+        for g in guesses[:3]:
+            self.add_item(self._report_btn(g))
+        self.add_item(self._ticket_btn())
+
+    def _report_btn(self, guess) -> discord.ui.Button:
+        btn = discord.ui.Button(label=f"🚩 舉發 {_who(guess.member)}"[:80],
+                                style=discord.ButtonStyle.danger)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            await _confirm_parties(
+                interaction, guild=self.guild, reporter=self.user,
+                target=guess.member, victim=self.victim, subject=self.detail,
+                channel_id=getattr(self.channel, "id", None),
+                witnesses=getattr(self, "witnesses_hint", None))
+
+        btn.callback = go
+        return btn
+
+    def _ticket_btn(self) -> discord.ui.Button:
+        btn = discord.ui.Button(label="🎫 只是問問題",
+                                style=discord.ButtonStyle.secondary)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            await _open_general_ticket(
+                user=self.user, guild=self.guild, channel=self.channel,
+                detail=self.detail,
+                respond=lambda t: interaction.followup.send(t, ephemeral=True),
+                followup=lambda **kw: interaction.followup.send(ephemeral=True, **kw),
+                skip_report_check=True)
+
+        btn.callback = go
+        return btn
+
+
+async def _open_general_ticket(*, user, guild, channel, detail: str, respond,
+                               followup, skip_report_check: bool = False) -> None:
     """開一張「一般問題」的單，並在描述指向某則訊息時請他確認是哪一則。
 
     /ticket open 和公告面板的按鈕共用這一段 —— 兩個入口的行為必須一致，
@@ -2159,6 +2386,18 @@ async def _open_general_ticket(*, user, guild, channel, detail: str, respond, fo
     """
     if not await _ticket_gate(user, detail, respond,
                               guild_id=getattr(guild, "id", None)):
+        return
+
+    # 這是在**檢舉某個人**還是在問問題？同一顆按鈕，走的路不一樣。
+    #
+    # 兩條路差很多：客服單是處理「某一則訊息」，舉發會**私訊當事人和證人**問說法。
+    # 所以判斷錯的代價不對稱 —— 把問題當成舉發，會有個毫不知情的人收到私訊。
+    # 因此分成兩種強度：
+    #   • @ 到了人、而且話裡在講他做了什麼 → 直接走舉發（訊號很確定）
+    #   • 只是提到某個名字 → 先問「你是要舉發他嗎」，他點頭才算
+    if not skip_report_check and await _maybe_report(
+            user=user, guild=guild, channel=channel, detail=detail,
+            respond=respond, followup=followup):
         return
 
     ticket = tickets.create(
@@ -2185,12 +2424,28 @@ async def _open_general_ticket(*, user, guild, channel, detail: str, respond, fo
                           thread_parent=channel)
         return
 
+    # 這張單是在檢舉某個人嗎（決定要不要順便開一件舉發）
+    is_report = bool(guild is not None
+                     and gconf.get(guild.id, "MOD_ENABLED")
+                     and tickets.looks_like_report(detail))
+
     async def picked(interaction: discord.Interaction,
                      message: discord.Message | None) -> None:
         if message is None:
-            await interaction.followup.send("好，那我就當成一般的問題來看 🌸",
-                                            ephemeral=True)
             fresh = tickets.get(ticket.id) or ticket
+            # 他說「都不是」，但話本身聽起來就是在檢舉某個人 → 直接請他指認。
+            #
+            # 這一步很重要：從文字認人本來就會失敗（實測「ob 口頭性騷擾蛤」——
+            # 那個人的顯示名稱是「虫合」，字被拆開了，怎麼比都比不到）。
+            # 比對不到就沉默地當成一般問題的話，一件性騷擾檢舉會變成一張沒人處理的單。
+            if is_report:
+                await interaction.followup.send(
+                    "那你直接指認是誰？我會分別私訊他和證人問說法 🚩\n"
+                    "-# 只是想問問題的話關掉這個就好，我已經把你說的事記成單了。",
+                    view=ReportPickView(detail), ephemeral=True)
+            else:
+                await interaction.followup.send("好，那我就當成一般的問題來看 🌸",
+                                                ephemeral=True)
             await _run_ticket(
                 fresh, reporter=user, target=None,
                 respond=lambda t: interaction.followup.send(t, ephemeral=True),
@@ -2205,6 +2460,15 @@ async def _open_general_ticket(*, user, guild, channel, detail: str, respond, fo
             fresh, reporter=user, target=message,
             respond=lambda t: interaction.followup.send(t, ephemeral=True),
             thread_parent=channel)
+
+        # **選完訊息就等於指認了人。** 名字比對不到沒關係 ——
+        # 他點的那一則的作者是誰，完全確定。
+        if is_report and message.author.id != user.id:
+            await _start_case(
+                guild=guild, reporter=user, target=message.author, victim=user,
+                subject=detail, witnesses=[], channel_id=message.channel.id,
+                message_id=message.id, message_text=message.content or "",
+                respond=lambda t: interaction.followup.send(t, ephemeral=True))
 
     await followup(
         embed=tickets.candidates_embed(candidates),
@@ -2280,7 +2544,8 @@ async def ticket_list(ctx: discord.ApplicationContext):
     # 和面板上的「📋 查看客服單」共用同一套顯示 —— 兩個入口長得不一樣只會讓人困惑
     rows = tickets.open_for_all(ctx.author.id, ctx.guild_id)
     await ctx.respond(
-        embed=tickets.list_embed(rows, as_staff=False, guild_id=ctx.guild_id),
+        embed=tickets.list_embed(rows, as_staff=False, guild_id=ctx.guild_id,
+                                 viewer_id=ctx.author.id),
         ephemeral=True)
 
 
@@ -2294,7 +2559,8 @@ async def ticket_staff(ctx: discord.ApplicationContext):
 
     rows = tickets.all_for_staff(ctx.guild_id)
     await ctx.respond(
-        embed=tickets.list_embed(rows, as_staff=True, guild_id=ctx.guild_id),
+        embed=tickets.list_embed(rows, as_staff=True, guild_id=ctx.guild_id,
+                                 viewer_id=ctx.author.id),
         ephemeral=True)
 
 
@@ -3490,6 +3756,7 @@ _PROMPT_KINDS = {
     "角色設定": ("PERSONA_PROMPT", "奈奈在這個伺服器的個性與說話方式"),
     "入群審核規則": ("REVIEW_RULES", "審核入群表單時的判斷標準"),
     "入群表單欄位": ("REVIEW_FORM_FIELDS", "一行一個欄位名稱"),
+    "版規": ("RULE_GUARD_RULES", "自傷相關貼文的判斷依據（版規守門用）"),
 }
 
 
@@ -3505,6 +3772,8 @@ def _current_text(guild_id: int | None, key: str) -> str:
         return gconf.get(guild_id, key) or config.PERSONA_PROMPT
     if key == "REVIEW_RULES":
         return gconf.get(guild_id, key) or review_module.REVIEW_RULES
+    if key == "RULE_GUARD_RULES":
+        return gconf.get(guild_id, key) or config.RULE_GUARD_RULES
     return str(gconf.get(guild_id, key) or "")
 
 
@@ -3554,21 +3823,595 @@ class PromptModal(discord.ui.Modal):
                     "由程式固定接在後面，改不掉也不用自己寫。")
         elif self.key == "REVIEW_RULES":
             note = "\n-# 回覆格式（那段 JSON）由程式固定接上，不用自己寫。"
+        elif self.key == "RULE_GUARD_RULES":
+            note = ("\n-# 判斷怎麼回、語氣要關心、以及「不確定就交給人」"
+                    "這些由程式固定接上，改不掉。")
 
         await interaction.response.send_message(
             f"✅ 「{self.label}」已更新（{done}）。{note}", ephemeral=True)
 
 
+# ── 版規守門 🛡️ ────────────────────────────────────────
+
+async def _guard_channel(guild_id: int):
+    """版規的事情要貼到哪 —— 沒單獨設就借客服單／警告頻道。"""
+    cid = (gconf.get(guild_id, "RULE_VOTE_CHANNEL_ID")
+           or gconf.get(guild_id, "MOD_CHANNEL_ID")
+           or gconf.get(guild_id, "TICKET_STAFF_CHANNEL_ID")
+           or gconf.get(guild_id, "ALERT_CHANNEL_ID"))
+    return bot.get_channel(cid) if cid else None
+
+
+async def handle_guard(message: discord.Message, verdict) -> None:
+    """同一次判斷裡的版規結果 → 照規則處置。
+
+    三條路差很多，而且**不對稱是刻意的**：
+      • 明確違規 → 刪、頻道留一句、私訊他怎麼改寫、管理員收到附還原鈕的卡片
+      • 說不準   → **不刪**，到管理頻道開投票，訊息留在原地
+      • 沒問題   → 什麼都不做（連紀錄都不留，不然等於在建檔監控每個人）
+    """
+    if verdict is None or verdict.result == guard.OK:
+        return
+
+    allowed = guard.may_act(message)
+    if not allowed.ok:
+        # 不能自己動手不代表沒事 —— 交給人看（管理員自己的貼文除外，
+        # 那種事不該由機器人把人叫出來公審）
+        if verdict.violating and "管理員" not in allowed.why:
+            await _guard_vote(message, verdict, note=f"（我不能自己處理：{allowed.why}）")
+        return
+
+    if verdict.result == guard.UNSURE:
+        await _guard_vote(message, verdict)
+        return
+
+    # ── 明確違規 ──
+    gid = message.guild.id
+    author = message.author
+    action_id, payload = await guard.take_down(bot, message, verdict)
+
+    # ① 頻道留一句（安靜刪掉會讓人以為自己看錯，發文者也會覺得被偷偷處理）
+    with contextlib.suppress(discord.HTTPException):
+        notice = await message.channel.send(
+            guard.notice_text(verdict, author.id), view=guard.NoticeView())
+        if action_id:
+            guard.set_notice_message(action_id, notice.id)
+
+    # ② 私訊他本人：關心的口氣 + 怎麼改寫 + 申訴
+    with contextlib.suppress(discord.HTTPException):
+        dm = author.dm_channel or await author.create_dm()
+        await dm.send(guard.dm_text(verdict, message.guild.name))
+
+    # ③ 管理員（附「↩ 放回去」）
+    channel = await _guard_channel(gid)
+    if channel is not None and action_id:
+        row = guard.action_row(action_id) or {}
+        with contextlib.suppress(discord.HTTPException):
+            card = await channel.send(
+                f"{moderation.ping_staff(gid)} 🛡️ 我移除了一則貼文".strip(),
+                embed=guard.staff_embed(row), view=guard.StaffView())
+            guard.set_staff_message(action_id, card.id)
+
+
+async def _guard_vote(message: discord.Message, verdict, note: str = "") -> None:
+    """說不準 → 開投票。**訊息留在原地**，投票期間不動它。"""
+    gid = message.guild.id
+    channel = await _guard_channel(gid)
+    if channel is None:
+        logger.info("🛡️ 想開投票但沒有管理頻道（#%d）", message.id)
+        return
+
+    vote_id = guard.open_vote(guild_id=gid, message=message, verdict=verdict)
+    if not vote_id:
+        return
+    row = {"id": vote_id, "guild_id": gid, "channel_id": message.channel.id,
+           "message_id": message.id, "author_id": message.author.id,
+           "author_name": message.author.display_name,
+           "excerpt": (message.content or "")[:500],
+           "reason": (verdict.reason + (" " + note if note else ""))[:600],
+           "status": guard.VOTING}
+    with contextlib.suppress(discord.HTTPException):
+        card = await channel.send(
+            f"{moderation.ping_staff(gid)} 🛡️ 有一則我判不準，請你們看一下".strip(),
+            embed=guard.vote_embed(row), view=guard.VoteView())
+        guard.set_vote_message(vote_id, card.id)
+    logger.info("🛡️ 開投票 #%d │ %s │ %s", vote_id,
+                message.author.display_name, verdict.reason[:60])
+
+
+async def _guard_vote_cast(interaction: discord.Interaction, row: dict,
+                           counts: dict) -> None:
+    """有人投票了 → 更新票數；到門檻就執行。"""
+    need = int(config.RULE_GUARD_VOTES_NEEDED)
+    keep, remove = counts.get("keep", 0), counts.get("remove", 0)
+    status = guard.VOTING
+    if remove >= need:
+        status = guard.REMOVED
+    elif keep >= need:
+        status = guard.KEPT
+
+    if status != guard.VOTING:
+        guard.close_vote(row["id"], status)
+        row = {**row, "status": status}
+
+    if status == guard.REMOVED:
+        channel = bot.get_channel(row["channel_id"])
+        msg = None
+        if channel is not None:
+            with contextlib.suppress(discord.HTTPException):
+                msg = await channel.fetch_message(row["message_id"])
+        if msg is not None:
+            v = guard.Verdict(result=guard.VIOLATION, category="投票決定",
+                              reason=f"管理員投票：{remove} 票移除",
+                              confidence=1.0)
+            action_id, _payload = await guard.take_down(bot, msg, v)
+            with contextlib.suppress(discord.HTTPException):
+                notice = await channel.send(
+                    guard.notice_text(v, row["author_id"]),
+                    view=guard.NoticeView())
+                if action_id:
+                    guard.set_notice_message(action_id, notice.id)
+            user = bot.get_user(row["author_id"])
+            if user is not None:
+                with contextlib.suppress(discord.HTTPException):
+                    dm = user.dm_channel or await user.create_dm()
+                    await dm.send(
+                        "管理員看過之後，把你稍早在群裡那則收起來了 🌸\n"
+                        "-# 不是因為你講的事情不重要 —— 是那樣的寫法"
+                        "可能會影響到其他正在撐著的人。\n"
+                        "-# 覺得弄錯了的話，在那個頻道按「↩ 我覺得弄錯了」跟我說。")
+
+    with contextlib.suppress(discord.HTTPException):
+        await interaction.message.edit(
+            embed=guard.vote_embed(row),
+            view=None if status != guard.VOTING else guard.VoteView())
+
+
+async def _guard_appeal(interaction: discord.Interaction, action_id: int) -> None:
+    await interaction.response.send_modal(GuardAppealModal(action_id))
+
+
+class GuardAppealModal(discord.ui.Modal):
+    """他說「我覺得弄錯了」時要寫的那段。
+
+    一定要他寫：管理員需要知道**他原本想講什麼**才判得出來是不是誤刪，
+    而且他寫的那段會變成「以後不要再擋這類」的依據（見 guard.learn_allow）。
+    """
+
+    def __init__(self, action_id: int) -> None:
+        super().__init__(title="跟我說哪裡弄錯了")
+        self.action_id = action_id
+        self.add_item(discord.ui.InputText(
+            label="你原本想講的是什麼？",
+            style=discord.InputTextStyle.long,
+            placeholder="例如：我是在說我撐過來了，不是在推薦方法。",
+            max_length=800, required=True))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        reason = (self.children[0].value or "").strip()
+        guard.open_appeal(self.action_id, interaction.user.id, reason)
+
+        row = guard.action_row(self.action_id) or {}
+        channel = await _guard_channel(row.get("guild_id") or 0)
+        if channel is not None:
+            with contextlib.suppress(discord.HTTPException):
+                card = await channel.send(
+                    f"{moderation.ping_staff(row.get('guild_id'))} "
+                    f"🛡️ <@{interaction.user.id}> 說我剛剛那則判錯了".strip(),
+                    embed=guard.staff_embed(guard.action_row(self.action_id) or row),
+                    view=guard.StaffView())
+                # **這張也要綁**，不然它上面的「放回去」會說找不到紀錄
+                guard.link_message(self.action_id, card.id, "appeal_card")
+        await interaction.followup.send(
+            "我收到了，已經請管理員再看一次 🌸\n"
+            "-# 他們覺得你說得有道理的話，我會把那則**連圖片一起**放回原頻道，"
+            "而且以後不會再擋類似的寫法。", ephemeral=True)
+
+
+async def _guard_staff_done(interaction: discord.Interaction, action_id: int,
+                            outcome: str, note: str) -> None:
+    """管理員按了放回去／維持移除。"""
+    guard.decide_appeal(action_id, outcome, interaction.user.id)
+    row = guard.action_row(action_id) or {}
+    with contextlib.suppress(discord.HTTPException):
+        await interaction.message.edit(embed=guard.staff_embed(row), view=None)
+
+    user = bot.get_user(row.get("author_id") or 0)
+    if user is not None:
+        with contextlib.suppress(discord.HTTPException):
+            dm = user.dm_channel or await user.create_dm()
+            await dm.send(
+                ("↩ 管理員看過了，你說得有道理 —— 我把那則放回原頻道了 🌸\n"
+                 "-# 以後類似的寫法我不會再擋。抱歉這次弄錯了。")
+                if outcome == "restored" else
+                ("管理員看過了，這次還是先收著 🙏\n"
+                 "-# 不是說你講的事不重要。想聊的話我都在。"))
+    logger.info("🛡️ 申訴處理 #%d → %s（由 %d）│ %s",
+                action_id, outcome, interaction.user.id, note)
+
+
 # ── 警告與舉發 ⚠️ ──────────────────────────────────────
 
+async def _case_sweeper() -> None:
+    """定期把「卡住」的案子往下推。
+
+    沒有這個的話，**一個不回話的人就能讓整件事永遠停在那裡** ——
+    而在那裡等的是來求助的那一個人。三種卡法各有各的處理：
+
+      1. 問了沒人回 → 標成「沒有回應」，照現有的說法判一次
+      2. 和解沒下文 → 當作沒有和解（私訊裡本來就寫「不回覆就當作不和解」）
+      3. 判完了但管理員也沒處理 → 結案，**但不是判定不成立**
+
+    第 3 點的措辭很重要：「先收起來」跟「你講的不算數」是兩回事，
+    而後者會讓人再也不想講。
+    """
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            await _sweep_cases_once()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🚩 掃卡住的案子失敗（忽略）：%s", e)
+        await asyncio.sleep(max(config.MOD_SWEEP_MINUTES, 1) * 60)
+
+
+async def _sweep_cases_once() -> None:
+    # ① 和解沒下文 → 當作不和解，然後重判
+    for case in moderation.settlements_timed_out():
+        moderation.decline_settlement(
+            case.id, reply=f"超過 {config.MOD_SETTLE_TIMEOUT_HOURS} 小時沒有回應")
+        logger.info("🤝 #%d 和解等太久，當作沒有和解", case.id)
+        await _settle_step(case.id)
+
+    # ② 問了沒人回 → 標記之後照現有的說法判
+    for case in moderation.asks_timed_out():
+        n = moderation.mark_unanswered(case.id, config.MOD_ASK_TIMEOUT_HOURS)
+        if not n:
+            continue
+        logger.info("🚩 #%d %d 個人超過 %d 小時沒回，先往下走",
+                    case.id, n, config.MOD_ASK_TIMEOUT_HOURS)
+        moderation.set_status(case.id, moderation.WAITING)
+        fresh = moderation.get_case(case.id)
+        if fresh is None:
+            continue
+        await moderation.notify_progress(
+            bot, fresh, f"有人一直沒有回覆，我先照目前收到的說法整理給管理員。")
+        await _judge_case(fresh)
+        await _sync_case(case.id)
+
+    # ③ 有人寫了申訴卻沒有下文（畫面死掉、他沒按「開始複審」）→ 直接複審。
+    #    他已經把話講了，**不能因為一顆沒按到的按鈕就當作沒發生**。
+    for case, _appeal in moderation.appeals_awaiting_review(minutes=10):
+        logger.info("⚖️ #%d 申訴寫了但沒開始，我直接複審", case.id)
+        await _finish_appeal(case.id)
+
+    # ④ 申訴證人不回 → 照現有的東西複審，不要讓人一直被罰著等
+    for case in moderation.appeal_asks_timed_out():
+        n = moderation.mark_unanswered(case.id, config.MOD_ASK_TIMEOUT_HOURS)
+        if n:
+            logger.info("⚖️ #%d 申訴證人超過 %d 小時沒回，先複審",
+                        case.id, config.MOD_ASK_TIMEOUT_HOURS)
+            await _finish_appeal(case.id)
+
+    # ⑤ 判完也沒人處理 → 結案（不是不成立）
+    for case in moderation.staff_timed_out():
+        moderation.set_status(
+            case.id, moderation.CLOSED,
+            verdict=(f"超過 {config.MOD_STAFF_TIMEOUT_HOURS} 小時沒有人處理，"
+                     f"自動結案。**這不是判定不成立** —— "
+                     f"還要處理的話按「成立」或重新開一件。"))
+        logger.info("🚩 #%d 管理員超時未處理，自動結案", case.id)
+        fresh = moderation.get_case(case.id)
+        if fresh is None:
+            continue
+        await moderation.notify_progress(
+            bot, fresh,
+            "這件事等了幾天都沒有管理員處理，我先把它收起來了。\n"
+            "-# 這不代表你講的不算數。還沒解決的話跟我說一聲，我可以重新開一件。")
+        await _sync_case(case.id)
+
+
+async def _sync_case(case_id: int) -> None:
+    """管理頻道那張卡和討論串那張進度卡一起更新。"""
+    await moderation.refresh_case(bot, case_id)
+    await moderation.refresh_progress(bot, case_id)
+
+
+#: 討論串裡「他才是受害者」這類話的線索。先用字串擋掉絕大多數的閒聊，
+#: 命中了才去對人 —— 這條路每一則補充都會經過。
+_ROLE_HINTS = ("受害者", "被害者", "被害人", "受害人", "當事人", "證人",
+               "才是", "其實是", "改成", "換成", "不是他", "搞錯")
+
+
+def _match_participant(case, guild, text: str):
+    """從一句話裡找出他在講案子裡的哪一個人。
+
+    只在**這件案子的參與者**裡找（通常三五個人），所以用字串比對就夠準，
+    不需要再打一次模型。認不出來就回 None，上面會列出所有人讓他點。
+    """
+    lowered = (text or "").lower()
+    ids = {int(m) for m in re.findall(r"<@!?(\d+)>", text or "")}
+    best = None
+    for uid, name, _role in moderation.participants(case):
+        if uid in ids:
+            return guild.get_member(uid) if guild else None
+        plain = moderation._norm_name(name)
+        if len(plain) >= 2 and plain in lowered:
+            best = uid
+    return (guild.get_member(best) if guild and best else None)
+
+
+class RoleChangeView(discord.ui.View):
+    """「要把 X 改成受害者嗎？」
+
+    一定要確認：改角色會**重新私訊那個人**，用的是另一套問法。
+    認錯人的話，一個只是被提到的人會突然收到「你被影響到了嗎」。
+    """
+
+    def __init__(self, case_id: int, member, new_role: str) -> None:
+        super().__init__(timeout=300)
+        self.case_id, self.member, self.new_role = case_id, member, new_role
+
+    @discord.ui.button(label="✅ 對，改", style=discord.ButtonStyle.primary)
+    async def yes(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        case = moderation.get_case(self.case_id)
+        if case is None:
+            await interaction.response.send_message("找不到這件案子。", ephemeral=True)
+            return
+        if interaction.user.id != case.reporter_id:
+            await interaction.response.send_message(
+                "只有提出這件事的人能改 🌸", ephemeral=True)
+            return
+        await interaction.response.defer()
+        ok, why = await moderation.reassign(bot, case, self.member, self.new_role)
+        await _sync_case(self.case_id)
+        for c in self.children:
+            c.disabled = True
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.edit_original_response(view=self)
+        await interaction.followup.send(
+            (f"✅ {_who(self.member)} 改成"
+             f"**{moderation._ROLE_LABEL.get(self.new_role, self.new_role)}**了。{why}")
+            if ok else f"沒有改：{why}")
+
+    @discord.ui.button(label="不用", style=discord.ButtonStyle.secondary)
+    async def no(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        for c in self.children:
+            c.disabled = True
+        await interaction.response.edit_message(view=self)
+
+
+async def _maybe_role_change(message: discord.Message, case) -> bool:
+    """舉發人在討論串裡說「其實 X 才是受害者」→ 問他要不要改。
+
+    只有**提出這件事的人**能改：他是唯一知道當時發生什麼的人，
+    而角色決定了誰會收到道歉、誰會被問話。
+    """
+    if message.author.id != case.reporter_id:
+        return False
+    text = (message.content or "").strip()
+    if not any(h in text for h in _ROLE_HINTS):
+        return False
+
+    new_role = (moderation.WITNESS
+                if ("證人" in text and "受害" not in text and "被害" not in text)
+                else moderation.VICTIM)
+    member = _match_participant(case, message.guild, text)
+    if member is None:
+        return False          # 認不出在講誰 → 當成一般補充記下來
+
+    old = moderation.role_of(case, member.id)
+    if old == new_role:
+        return False
+
+    label = moderation._ROLE_LABEL
+    await message.reply(
+        f"你是說 **{_who(member)}** 其實是"
+        f"**{label.get(new_role, new_role)}**嗎？\n"
+        f"-# 改的話我會用{label.get(new_role, new_role)}的問法**重新私訊他**，"
+        f"他先前以{label.get(old, old or '其他身分')}講過的話我會留著。",
+        view=RoleChangeView(case.id, member, new_role), mention_author=False)
+    return True
+
+
+async def handle_case_thread(message: discord.Message) -> bool:
+    """舉發的討論串裡有人講話。
+
+    舉發人補充的內容要進到案子裡（管理員看得到），管理員在裡面講話時
+    奈奈不插嘴 —— 那時候是人在跟當事人談。
+    """
+    case = moderation.by_thread(message.channel.id)
+    if case is None:
+        return False
+
+    perms = getattr(message.author, "guild_permissions", None)
+    is_staff = bool(perms and (perms.manage_messages or perms.manage_guild))
+    if is_staff and message.author.id != case.reporter_id:
+        return True          # 管理員接手了，不記成「舉發人的補充」也不回話
+
+    text = (message.content or "").strip()
+    if not text:
+        return True
+
+    # 「其實 X 才是受害者」這種補充要當成**角色調整**，不是普通留言
+    if await _maybe_role_change(message, case):
+        return True
+
+    moderation.add_note(case.id, message.author.id,
+                        message.author.display_name, text)
+    await _sync_case(case.id)
+    with contextlib.suppress(discord.HTTPException):
+        await message.add_reaction("📝")      # 收到了，但不洗版
+    logger.info("🚩 #%d 補充（%d 字）│ %s", case.id, len(text),
+                message.author.display_name)
+    return True
+
+
 async def _case_answer_arrived(case_id: int) -> None:
-    """有人回了說法 → 更新卡片；收齊了就把狀態推到「等你裁決」。"""
+    """有人回了說法 → 更新卡片；收齊了就把狀態推到「等你裁決」並問和解。"""
     case = moderation.get_case(case_id)
     if case is None:
         return
+
+    # 申訴證人回話了 → 收齊就複審（案子本身已經結案，不走下面那段）
+    appeal = moderation.appeal_of(case_id)
+    if appeal is not None and not appeal.decided:
+        if moderation.appeal_ready(case):
+            await _finish_appeal(case_id)
+        await _sync_case(case_id)
+        return
     if case.status == moderation.ASKING and moderation.all_answered(case):
         moderation.set_status(case_id, moderation.WAITING)
-    await moderation.refresh_case(bot, case_id)
+        case = moderation.get_case(case_id) or case
+
+        await moderation.notify_progress(
+            bot, case, "相關的人都回覆了，我正在整理給管理員看。")
+
+        # 說法收齊了 → 請模型給一個判斷（它說了不算，見 may_auto_apply）
+        await _judge_case(case)
+        case = moderation.get_case(case_id) or case
+
+        # **先收說法，才談和解。** 一開口就問「要不要和解」等於在他還沒講完話
+        # 之前就先幫他決定這件事沒那麼嚴重。
+        if case.open:
+            why = await moderation.offer_settlement(bot, case)
+            if why:
+                logger.info("🤝 #%d 不提和解：%s", case_id, why)
+    await _sync_case(case_id)
+
+
+async def _judge_case(case: moderation.Case) -> None:
+    """三方說法收齊 → 讓模型判一次，能自動生效的就直接生效。
+
+    能不能自動是**程式**決定的（moderation.may_auto_apply）：
+    成立且夠有把握才自動；不成立一律只寫成建議等人按 ——
+    自動駁回對來求助的人是不可逆的傷害，而自動成立錯了還救得回來
+    （警告可撤銷、點數會退、處置能解除，當事人也會收到可以申訴的通知）。
+    """
+    j = await moderation.judge(case)
+    if j is None:
+        return
+
+    label = {"upheld": "成立", "rejected": "不成立", "unclear": "說不準"}.get(
+        j.verdict, j.verdict)
+    note = (f"**{label}**（信心 {j.confidence:.0%}"
+            + (f"，建議記 {j.points} 點" if j.points else "") + f"）\n{j.reason}")
+
+    check = moderation.may_auto_apply(case, j)
+    if not check.allowed:
+        moderation.set_ai_note(case.id, note + f"\n-# 沒有自動執行：{check.reason}")
+        return
+
+    guild = bot.get_guild(case.guild_id)
+    member = guild.get_member(case.target_id) if guild else None
+    w = moderation.warn(guild_id=case.guild_id, user_id=case.target_id,
+                        user_name=case.target_name, reason=case.subject,
+                        points=j.points, case_id=case.id)
+    points = moderation.points_of(case.guild_id, case.target_id)
+    done = await moderation.enforce(guild, member, points=points,
+                                    case_id=case.id, reason=case.subject) \
+        if guild is not None else moderation.Enforced()
+
+    verdict = f"我判定成立，記 {w.points} 點（累計 {points} 點）"
+    if done.done:
+        mins = f" {done.minutes} 分鐘" if done.minutes else ""
+        verdict += (f"\n→ 已自動"
+                    f"{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}")
+    elif done.why and done.why != "還沒踩到門檻":
+        verdict += f"\n→ 該處置但沒做成：{done.why}"
+    verdict += "\n-# 判斷有誤的話按「不成立」，或用 `/mod unwarn` 撤銷（點數會退回去）"
+
+    moderation.set_ai_note(case.id, note)
+    moderation.set_status(case.id, moderation.UPHELD, verdict=verdict)
+    await _tell_punished(guild, case.target_id, case.subject, points, done)
+    await moderation.notify_progress(
+        bot, case, "這件事判定成立了，已經按規則處理。謝謝你願意講出來 🌸")
+    logger.info("🚩 #%d 自動判定成立 │ %d 點 │ 信心 %.0f%%",
+                case.id, points, j.confidence * 100)
+
+
+async def _settle_step(case_id: int) -> None:
+    """和解流程往前走了一步（寫了話、或有人說不要）。"""
+    case = moderation.get_case(case_id)
+    if case is None:
+        return
+    st = moderation.settlement_of(case_id)
+    if st is not None and st.apology_at and not (st.accepted_at or st.declined_at):
+        await moderation.relay_apology(bot, case)
+        await _sync_case(case_id)
+        return
+
+    # **和解破局 → 重判一次。**
+    #
+    # 第一次判是在收齊說法的當下，那時候還不知道和解會怎麼收場。
+    # 受害者不接受道歉是很強的證據：他不認為這件事沒事 ——
+    # 少了這條，模型只看得到當事人那句「開玩笑的而已」，然後判不成立
+    # （實測單 #1 就是這樣）。
+    if st is not None and st.declined and case.open:
+        await _judge_case(moderation.get_case(case_id) or case)
+    await _sync_case(case_id)
+
+
+async def _settled(case_id: int) -> None:
+    """和解成立 → 減免。
+
+    兩種情況都要處理：
+      • 還沒裁決就和解 → 這件事以和解結案，記 0 點（紀錄留著）
+      • 已經裁決處置過才和解 → **退點並解除禁言**，不然「和解降低懲罰」是空話
+    """
+    case = moderation.get_case(case_id)
+    if case is None:
+        return
+    guild = bot.get_guild(case.guild_id)
+
+    # 這件事如果已經開過警告，把它撤掉再補一張和解後的（點數照設定減免）
+    base = 1
+    for w in moderation.warnings_of(case.guild_id, case.target_id,
+                                    include_expired=True):
+        if w.case_id == case.id and w.active:
+            base = w.points
+            moderation.revoke(w.id, staff_id=0)
+    points = moderation.settle_points(case.guild_id, base)
+    moderation.warn(guild_id=case.guild_id, user_id=case.target_id,
+                    user_name=case.target_name,
+                    reason=f"[和解結案] {case.subject}", points=points,
+                    case_id=case.id)
+    moderation.set_discount(case.id, base - points)
+
+    lifted = ""
+    if guild is not None:
+        # 只解除這件案子造成的處置 —— 別件的禁言沒有人同意要解
+        aid = moderation.last_action(case.guild_id, case.target_id,
+                                     case_id=case.id)
+        if aid:
+            lifted = await moderation.undo_action(guild, aid, staff_id=0)
+
+    moderation.set_status(
+        case.id, moderation.SETTLED,
+        verdict=(f"雙方和解。原本 {base} 點 → 記 {points} 點"
+                 + (f"\n→ {lifted}" if lifted else "")))
+    await _sync_case(case.id)
+    logger.info("🤝 #%d 和解成立 │ %d 點 → %d 點%s",
+                case.id, base, points, f" │ {lifted}" if lifted else "")
+
+    # 兩邊都告訴一聲，不然他們不知道這件事收在哪裡
+    for uid, text in (
+        (case.target_id,
+         f"對方接受了你的話，這件事就到這裡了 🤝\n"
+         f"-# 紀錄還是會留著（記 {points} 點）"
+         + ("，剛剛的處置也解除了。" if lifted.startswith("已撤銷") else "。")),
+        (case.reporter_id,
+         "謝謝你願意接受和解，這件事我記成和解結案了 🌸\n"
+         "-# 之後如果又發生類似的事，管理員看得到這一次的紀錄。"),
+    ):
+        user = bot.get_user(uid)
+        if user is None:
+            continue
+        try:
+            dm = user.dm_channel or await user.create_dm()
+            await dm.send(text)
+        except discord.HTTPException:
+            pass
 
 
 async def _case_upheld(case: moderation.Case,
@@ -3587,6 +4430,8 @@ async def _case_upheld(case: moderation.Case,
                                     case_id=case.id, reason=case.subject)
 
     verdict = f"由 <@{interaction.user.id}> 判定成立，記 {w.points} 點（累計 {points} 點）"
+    await moderation.notify_progress(
+        bot, case, "管理員判定成立了，已經按規則處理。謝謝你願意講出來 🌸")
     if done.done:
         mins = f" {done.minutes} 分鐘" if done.minutes else ""
         verdict += f"\n→ 已自動{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}"
@@ -3594,7 +4439,7 @@ async def _case_upheld(case: moderation.Case,
         verdict += f"\n→ 該處置但沒做成：{done.why}"
     moderation.set_status(case.id, moderation.UPHELD, verdict=verdict)
 
-    await moderation.refresh_case(bot, case.id)
+    await _sync_case(case.id)
     await _tell_punished(guild, case.target_id, case.subject, points, done)
     logger.info("🚩 #%d 成立 │ %s │ 累計 %d 點", case.id, case.target_name, points)
 
@@ -3608,17 +4453,22 @@ async def _tell_punished(guild, user_id: int, reason: str, points: int,
     user = bot.get_user(user_id)
     if user is None:
         return
-    lines = [f"關於先前反映的事，管理員判定成立了：{reason[:200]}",
+    lines = [f"關於先前反映的事，判定成立了：{reason[:200]}",
              f"你目前累計 **{points} 點**警告。"]
     if done.done:
         mins = f" {done.minutes} 分鐘" if done.minutes else ""
         lines.append(
             f"依這個伺服器設定的規則，已經自動"
             f"**{moderation._ACTION_LABEL.get(done.action, done.action)}{mins}**。")
-    lines.append("-# 覺得判斷有誤的話，可以直接跟管理員說，警告是可以撤銷的。")
+    lines.append("")
+    lines.append("**你覺得這個判斷有誤嗎？**")
+    lines.append(f"-# 申訴的話我會重新看一次，**不會讓處置變重**。"
+                 f"也可以直接在這裡用你自己的話跟我說，"
+                 f"{config.MOD_APPEAL_WINDOW_DAYS} 天內都可以。")
     try:
         dm = user.dm_channel or await user.create_dm()
-        await dm.send("\n".join(lines))
+        await dm.send("\n".join(lines),
+                      view=AppealButton() if config.MOD_APPEAL_ENABLED else None)
     except discord.HTTPException:
         pass
 
@@ -3649,7 +4499,8 @@ async def handle_case_dm(message: discord.Message) -> bool:
 
 
 async def _start_case(*, guild, reporter, target, subject: str,
-                      witnesses: list, channel_id: int | None = None,
+                      witnesses: list, victim=None, no_victim: bool = False,
+                      channel_id: int | None = None,
                       message_id: int | None = None, message_text: str = "",
                       respond=None) -> None:
     """開一件舉發並把該問的人都問一輪。"""
@@ -3657,6 +4508,9 @@ async def _start_case(*, guild, reporter, target, subject: str,
         guild_id=guild.id, reporter_id=reporter.id,
         reporter_name=reporter.display_name,
         target_id=target.id, target_name=target.display_name,
+        victim_id=(0 if no_victim else getattr(victim, "id", None)),
+        victim_name=("（沒有特定受害者）" if no_victim
+                     else getattr(victim, "display_name", "")),
         subject=subject, channel_id=channel_id, message_id=message_id,
         message_text=message_text)
     if case is None:
@@ -3664,27 +4518,959 @@ async def _start_case(*, guild, reporter, target, subject: str,
             await respond(blocked)
         return
 
+    # 從這裡開始整段包起來：案子已經建了、當事人可能也已經收到私訊，
+    # 中間任何一步壞掉都不能讓舉發的人**完全沒有回應**
+    # （實測就發生過：一個打錯的模組別名讓它靜靜地停在這裡，
+    # 使用者只看到「點了舉發沒反應」，但當事人其實已經被私訊了）。
     asked = []
-    if gconf.get(guild.id, "MOD_ASK_ACCUSED"):
-        if await moderation.ask(bot, case, target, moderation.ACCUSED):
-            asked.append("當事人")
-    if guild_config.get(guild.id, "MOD_ASK_WITNESS"):
-        for w in witnesses[:config.MOD_MAX_WITNESSES]:
-            if await moderation.ask(bot, case, w, moderation.WITNESS):
-                asked.append(w.display_name)
+    try:
+        if gconf.get(guild.id, "MOD_ASK_ACCUSED"):
+            if await moderation.ask(bot, case, target, moderation.ACCUSED):
+                asked.append("當事人")
+        # 受害者不是來講的那個人 → 一定要問他。
+        # 他才是真正的當事人，而整件事到目前為止都是別人替他說的。
+        if victim is not None and victim.id != reporter.id \
+                and victim.id != target.id \
+                and gconf.get(guild.id, "MOD_ASK_VICTIM"):
+            if await moderation.ask(bot, case, victim, moderation.VICTIM):
+                asked.append(f"{victim.display_name}（被影響到的人）")
 
-    fresh = moderation.get_case(case.id) or case
-    if moderation.all_answered(fresh):      # 一個都問不到 → 直接交給管理員
-        moderation.set_status(case.id, moderation.WAITING)
-        fresh = moderation.get_case(case.id) or fresh
-    await moderation.post_case(bot, fresh)
+        if gconf.get(guild.id, "MOD_ASK_WITNESS"):
+            for w in witnesses[:config.MOD_MAX_WITNESSES]:
+                if await moderation.ask(bot, case, w, moderation.WITNESS):
+                    asked.append(w.display_name)
+
+        fresh = moderation.get_case(case.id) or case
+        if moderation.all_answered(fresh):      # 一個都問不到 → 直接交給管理員
+            moderation.set_status(case.id, moderation.WAITING)
+            fresh = moderation.get_case(case.id) or fresh
+        await moderation.post_case(bot, fresh)
+        thread = await moderation.open_case_thread(bot, fresh, reporter)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("🚩 #%d 建立後的流程出錯：%s", case.id, e)
+        if respond:
+            await respond(f"這件事我記成 **#{case.id}** 了 🚩，"
+                          f"但中間出了點狀況，我已經把它留給管理員看。")
+        return
 
     if respond:
         note = ("我已經分別私訊了 " + "、".join(asked) + "，收到說法就會轉給管理員。"
                 if asked else "我問不到當事人（他可能關閉了私訊），已經直接交給管理員。")
+        if victim is not None and victim.id != reporter.id:
+            note += f"\n這件事我記成是 **{victim.display_name}** 被影響到的。"
+        where = (f"\n後續在這裡談，進度也會更新在那邊 → {thread.mention}"
+                 if thread is not None else
+                 "\n進度我會私訊通知你，也可以隨時用 `/report_status` 查。")
         await respond(
-            f"收到了，這件事我記成 **#{case.id}** 🚩\n{note}\n"
+            f"收到了，這件事我記成 **#{case.id}** 🚩\n{note}{where}\n"
             f"-# 你的說法和他們的說法只有管理員看得到，彼此看不到。")
+
+
+class ReportPickView(discord.ui.View):
+    """認不出來時請他自己挑人。
+
+    挑人選單挑到的是**帳號本身**，不會因為暱稱重複或改名而認錯。
+    """
+
+    def __init__(self, subject: str) -> None:
+        super().__init__(timeout=300)      # 當下的互動，不用持久化
+        self.subject = subject
+
+    @discord.ui.user_select(placeholder="你要舉發誰？", min_values=1, max_values=1)
+    async def pick(self, select: discord.ui.Select,
+                   interaction: discord.Interaction) -> None:
+        target = select.values[0]
+        if getattr(target, "bot", False) or target.id == interaction.user.id:
+            await interaction.response.send_message(
+                "不能舉發機器人或你自己喔 🌸", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await _confirm_parties(
+            interaction, guild=interaction.guild, reporter=interaction.user,
+            target=target, victim=interaction.user, subject=self.subject,
+            channel_id=interaction.channel_id)
+
+
+class ReportConfirmView(discord.ui.View):
+    """「你是說他嗎？」—— 猜到的人一定要他點頭。
+
+    舉發會讓對方收到私訊。認錯人的話，一個毫不知情的人會突然被問
+    「有人反映了一件跟你有關的事」—— 這種錯不能自動發生。
+    """
+
+    def __init__(self, subject: str, guesses: list, victim=None,
+                 witnesses: list | None = None) -> None:
+        super().__init__(timeout=300)
+        self.subject = subject
+        self.victim = victim
+        # 存在 instance 上，不能放 class 上 ——
+        # 兩個人同時舉發的話會互相蓋掉對方的證人名單
+        self.witnesses_hint = witnesses or []
+        for g in guesses[:4]:
+            self.add_item(self._button(g))
+        self.add_item(self._other())
+
+    def _button(self, guess) -> discord.ui.Button:
+        btn = discord.ui.Button(label=f"是 {_who(guess.member)}"[:80],
+                                style=discord.ButtonStyle.primary)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            await _confirm_parties(
+                interaction, guild=interaction.guild, reporter=interaction.user,
+                target=guess.member, victim=self.victim, subject=self.subject,
+                channel_id=interaction.channel_id,
+                witnesses=self.witnesses_hint)
+
+        btn.callback = go
+        return btn
+
+    def _other(self) -> discord.ui.Button:
+        btn = discord.ui.Button(label="都不是，我自己挑",
+                                style=discord.ButtonStyle.secondary)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.send_message(
+                "那你挑一下是誰 🚩", view=ReportPickView(self.subject),
+                ephemeral=True)
+
+        btn.callback = go
+        return btn
+
+
+def _who(member) -> str:
+    """名字＋帳號。**名字像的時候一定要這樣寫**。
+
+    伺服器裡叫「小黑」「小黑貓」「小黑🖤」的可能是三個人，光看暱稱分不出來，
+    而舉發按錯人的代價是一個無關的人收到私訊。帳號名稱（@handle）不會重複。
+    """
+    name = getattr(member, "display_name", "") or ""
+    handle = getattr(member, "name", "") or ""
+    return f"{name}（@{handle}）" if handle and handle != name else name
+
+
+def _looks_alike(guesses: list) -> bool:
+    """這幾個猜到的人名字是不是很像（像到要特別提醒他看清楚）。"""
+    names = [moderation._norm_name(getattr(g.member, "display_name", ""))
+             for g in guesses]
+    return any(a != b and (a in b or b in a) for a in names for b in names) \
+        or len(set(names)) < len(names)
+
+
+class PartyConfirmView(discord.ui.View):
+    """確認「受害者是誰」，順便挑證人。
+
+    **開案之前一定要問清楚。** 受害者和證人都會收到私訊：
+    受害者會拿到對方的道歉（那是別人的私事），證人會被要求講出他看到什麼。
+    名字認錯的話，那兩則私訊會送到完全不相干的人手上。
+
+    當事人已經在上一步確認過了，這裡只處理剩下的兩個角色。
+    """
+
+    def __init__(self, *, guild, reporter, target, subject: str,
+                 channel_id: int | None, victims: list, witnesses: list,
+                 victim=None, message_id: int | None = None,
+                 message_text: str = "") -> None:
+        super().__init__(timeout=300)
+        self.guild, self.reporter, self.target = guild, reporter, target
+        self.subject, self.channel_id = subject, channel_id
+        self.message_id, self.message_text = message_id, message_text
+        # **預設值一定要有。** 一開始寫成「沒有候選就是 None」，結果模型判定
+        # 受害者就是舉發人時，整件案子被記成「沒有受害者」——
+        # 而那是最常見的情況（他自己來講他自己的事）。
+        self.victim = victim or (victims[0].member if victims else reporter)
+        self.witnesses: list = []
+
+        for g in victims[:2]:
+            self.add_item(self._victim_btn(g))
+        self.add_item(self._victim_btn(None, label="受害者是我"))
+        self.add_item(self._no_victim_btn())
+        for g in witnesses[:2]:
+            self.add_item(self._witness_btn(g))
+        self.add_item(self._go())
+
+    def _victim_btn(self, guess, label: str = "") -> discord.ui.Button:
+        btn = discord.ui.Button(
+            label=(label or f"受害者是 {_who(guess.member)}")[:80],
+            style=discord.ButtonStyle.secondary, row=1)
+
+        async def go(interaction: discord.Interaction) -> None:
+            self.victim = guess.member if guess else self.reporter
+            who = _who(self.victim) if guess else "你自己"
+            await interaction.response.send_message(
+                f"好，受害者記成 **{who}** 🌸", ephemeral=True)
+
+        btn.callback = go
+        return btn
+
+    def _no_victim_btn(self) -> discord.ui.Button:
+        """洗版、廣告這種沒有特定受害者的案子。
+
+        要有這顆是因為**和解是兩個人之間的事**：沒有受害者的話沒有人能接受道歉，
+        硬把舉發人放到那個位置，等於要一個路過的人代替整個社群原諒。
+        """
+        btn = discord.ui.Button(label="沒有特定受害者（洗版／廣告）",
+                                style=discord.ButtonStyle.secondary, row=1)
+
+        async def go(interaction: discord.Interaction) -> None:
+            self.victim = None
+            await interaction.response.send_message(
+                "好，這件事我記成沒有特定受害者 🌸\n"
+                "-# 這種案子不會提和解，會直接交給管理員判。", ephemeral=True)
+
+        btn.callback = go
+        return btn
+
+    def _witness_btn(self, guess) -> discord.ui.Button:
+        btn = discord.ui.Button(label=f"＋證人 {_who(guess.member)}"[:80],
+                                style=discord.ButtonStyle.secondary, row=2)
+
+        async def go(interaction: discord.Interaction) -> None:
+            if guess.member not in self.witnesses:
+                self.witnesses.append(guess.member)
+            await interaction.response.send_message(
+                f"好，我會問 **{_who(guess.member)}** 🌸", ephemeral=True)
+
+        btn.callback = go
+        return btn
+
+    @discord.ui.user_select(placeholder="受害者是誰？（預設：你自己）",
+                            min_values=0, max_values=1, row=0)
+    async def pick_victim(self, select: discord.ui.Select,
+                          interaction: discord.Interaction) -> None:
+        picked = select.values[0] if select.values else None
+        if picked is not None and getattr(picked, "bot", False):
+            await interaction.response.send_message("那是機器人喔 🌸", ephemeral=True)
+            return
+        self.victim = picked or self.reporter
+        await interaction.response.send_message(
+            f"好，受害者記成 **{_who(self.victim)}** 🌸", ephemeral=True)
+
+    @discord.ui.user_select(placeholder="還有誰在場？（可選，最多 3 位）",
+                            min_values=0, max_values=3, row=3)
+    async def pick_witness(self, select: discord.ui.Select,
+                           interaction: discord.Interaction) -> None:
+        self.witnesses = [u for u in select.values
+                          if not getattr(u, "bot", False)
+                          and u.id not in (self.reporter.id, self.target.id)]
+        names = "、".join(_who(u) for u in self.witnesses) or "（沒有）"
+        await interaction.response.send_message(f"證人：{names}", ephemeral=True)
+
+    def _go(self) -> discord.ui.Button:
+        btn = discord.ui.Button(label="✅ 就這樣，送出",
+                                style=discord.ButtonStyle.primary, row=4)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            for child in self.children:
+                child.disabled = True
+            with contextlib.suppress(discord.HTTPException):
+                await interaction.edit_original_response(view=self)
+            await _start_case(
+                guild=self.guild, reporter=self.reporter, target=self.target,
+                victim=self.victim, no_victim=self.victim is None,
+                subject=self.subject,
+                witnesses=self.witnesses, channel_id=self.channel_id,
+                message_id=self.message_id, message_text=self.message_text,
+                respond=lambda t: interaction.followup.send(t, ephemeral=True))
+            self.stop()
+
+        btn.callback = go
+        return btn
+
+
+async def _confirm_parties(interaction: discord.Interaction, *, guild, reporter,
+                           target, victim, subject: str,
+                           channel_id: int | None = None,
+                           message_id: int | None = None,
+                           message_text: str = "",
+                           witnesses: list | None = None) -> None:
+    """當事人確定之後，把受害者和證人也確認一遍再開案。
+
+    名字沒有疑義（受害者就是他自己、也沒有其他人被提到）就直接開案 ——
+    沒必要為了問而問。
+    """
+    exclude = (reporter.id, target.id)
+    third_party = victim is not None and victim.id != reporter.id
+    victims = moderation.victim_options(guild, victim, exclude_ids=exclude) \
+        if third_party else []
+    skip = exclude + ((victim.id,) if victim is not None else ())
+    if witnesses:
+        # 模型已經初步篩過了 —— 它挑的比字串比對準得多
+        witnesses = [moderation.Guess(w, "我判斷他當時可能在場", False)
+                     for w in witnesses if w.id not in skip]
+    else:
+        witnesses = moderation.witness_options(guild, subject, exclude_ids=skip)
+
+    hurt = victim or reporter
+    who = "你自己" if hurt.id == reporter.id else _who(hurt)
+
+    bits = [f"**被影響到的是**：{who}"
+            + ("（我判斷的）" if hurt.id != reporter.id else "")]
+    if len(victims) > 1:
+        bits.append("有名字很像的人，不是他的話按下面改。")
+    if witnesses:
+        bits.append("事由裡還提到別人，他們如果在場可以加成證人（我會分別問他們）。")
+    else:
+        bits.append("有其他人在場的話用下面的選單加證人（可以不加）。")
+
+    await interaction.followup.send(
+        "開案之前確認一下 🚩\n" + "\n".join(bits)
+        + "\n-# 受害者會收到對方的道歉、證人會被問看到什麼，所以要挑對人。",
+        view=PartyConfirmView(
+            guild=guild, reporter=reporter, target=target, subject=subject,
+            channel_id=channel_id, victims=victims, witnesses=witnesses,
+            victim=hurt, message_id=message_id, message_text=message_text),
+        ephemeral=True)
+
+
+async def _report_resolve_target(*, guild, author, channel_id: int | None,
+                                 subject: str, send, respond=None,
+                                 channel=None, interaction=None) -> None:
+    """從事由裡認出當事人；認不出來或不只一個就問他。
+
+    send(content=..., view=...) 由呼叫端給 —— 這條路同時服務斜線指令、
+    面板按鈕和「開單時判斷出是舉發」，三邊回話的方式都不一樣。
+    """
+    guesses, victim, _, ai_witnesses = await moderation.find_parties_ai(
+        guild, channel, subject, author)
+
+    # @ 到的人是確定的，不用再問「是不是他」——
+    # 但受害者和證人還是要確認（他們也會收到私訊）
+    if len(guesses) == 1 and guesses[0].sure and interaction is not None:
+        await _confirm_parties(
+            interaction, guild=guild, reporter=author, target=guesses[0].member,
+            victim=victim, subject=subject, channel_id=channel_id,
+            witnesses=ai_witnesses)
+        return
+    if len(guesses) == 1 and guesses[0].sure:
+        await _start_case(
+            guild=guild, reporter=author, target=guesses[0].member,
+            victim=victim, subject=subject, witnesses=[], channel_id=channel_id,
+            respond=respond or (lambda t: send(content=t)))
+        return
+
+    if guesses:
+        alike = _looks_alike(guesses)
+        names = "、".join(_who(g.member) for g in guesses[:4])
+        hurt = ("　受害者：**" + _who(victim) + "**（我判斷的，不對的話按「都不是」重來）"
+                if victim is not None and victim.id != author.id else "")
+        head = ("這裡有幾個名字很像的人，你要舉發的是哪一位？🚩"
+                if alike else f"你說的是**{names}**嗎？🚩{hurt}")
+        body = (f"\n{names}" if alike else "")
+        await send(content=f"{head}{body}\n-# {guesses[0].why}"
+                           + ("　選錯的話對方會收到不相干的私訊，請看一下 @ 後面的帳號。"
+                              if alike else ""),
+                   view=ReportConfirmView(subject, guesses, victim,
+                                          ai_witnesses))
+        return
+
+    await send(content="我從你的描述認不出是誰，你挑一下 🚩\n"
+                       "-# 我會分別私訊他和證人，各自的說法互相看不到。",
+               view=ReportPickView(subject))
+
+
+#: 私訊裡一看就是在申訴的話 —— **只是快速通道**，用來省下一次模型呼叫。
+#: 真正的判斷交給模型（見 handle_appeal_dm）：使用者的用字不會照著清單走，
+#: 實測有人講「我想申請人工複核」「希望有真人再次審閱」，
+#: 這些字一個都不在清單裡，整條申訴路徑就這樣沒被觸發，掉回閒聊。
+_APPEAL_HINTS = (
+    "申訴", "上訴", "不服", "冤枉", "很冤", "不公平", "不公正", "誤會", "搞錯",
+    "弄錯", "我沒有", "不是我", "憑什麼", "為什麼要", "為什麼會", "為何",
+    "解除", "撤銷", "取消", "解禁", "禁言", "警告", "處罰", "懲罰", "被罰",
+    "判錯", "冤", "誤判", "申請解除", "複核", "複審", "審閱", "再次審",
+    "重新審", "重新看", "人工", "真人", "太重", "不合理", "我方說法",
+)
+
+
+class AppealConfirmView(discord.ui.View):
+    """「你是要申訴嗎？」—— 他在私訊裡講了，用他原本那句話當理由。
+
+    要確認是因為這條路是**寬鬆偵測**：他可能只是在抱怨、在講別人的事，
+    或只是想找人說話。沒問就直接開一件申訴，等於把他的情緒當成程序文件。
+    """
+
+    def __init__(self, case_id: int, text: str) -> None:
+        super().__init__(timeout=600)
+        self.case_id, self.text = case_id, text
+
+    @discord.ui.button(label="✅ 對，我要申訴", style=discord.ButtonStyle.primary)
+    async def yes(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        await interaction.response.defer()
+        for c in self.children:
+            c.disabled = True
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.edit_original_response(view=self)
+        await _run_appeal(interaction, self.case_id, self.text)
+
+    @discord.ui.button(label="✍️ 我想再說清楚一點",
+                       style=discord.ButtonStyle.secondary)
+    async def more(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        await interaction.response.send_modal(AppealModal(self.case_id))
+
+    @discord.ui.button(label="不是，只是聊聊", style=discord.ButtonStyle.secondary)
+    async def no(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        for c in self.children:
+            c.disabled = True
+        await interaction.response.edit_message(
+            content="好，那我們繼續聊 🌸", view=self)
+
+
+async def handle_appeal_dm(message: discord.Message) -> bool:
+    """私訊裡用自己的話說「這個處罰不對」→ 問他要不要當成申訴。
+
+    為什麼要接這條：知道有 `/appeal` 這個指令的人本來就會用它。
+    真正需要申訴管道的那些人，通常是直接跑來跟她說「為什麼我被禁言」——
+    那句話如果只換來一句安慰，他就只剩下去找管理員吵這條路了。
+
+    **回 False 就會照常走聊天流程** —— 沒有攔截任何東西。
+    """
+    if not config.MOD_APPEAL_ENABLED:
+        return False
+    text = (message.content or "").strip()
+    if not text:
+        return False
+
+    # **先查有沒有可以申訴的處置**（一次便宜的資料庫查詢）。
+    # 沒有的話不管他說什麼都不是申訴，也就不用花模型。
+    case = moderation.appealable_for(message.author.id)
+    if case is None:
+        return False
+
+    # **回覆那則通知本身就是在講那件事。**
+    #
+    # 他最自然的動作就是對著「你覺得這個判斷有誤嗎？」按回覆然後打字 ——
+    # 那時候他打的可能只是「是」「對啊」「我要」，任何偵測都認不出那是申訴，
+    # 但被回覆的那則訊息講得清清楚楚。
+    replied_to_notice = False
+    ref = message.reference
+    quoted = getattr(ref, "resolved", None) if ref is not None else None
+    if quoted is not None and getattr(quoted, "author", None) is not None \
+            and quoted.author.id == bot.user.id:
+        body = quoted.content or ""
+        replied_to_notice = any(
+            k in body for k in ("你覺得這個判斷有誤嗎", "要申訴的話按下面",
+                                "判定成立了", "我要申訴"))
+
+    # 其餘情況：關鍵字命中就直接算（省一次呼叫），沒命中才問模型 ——
+    # 使用者的用字永遠不會照著清單走。
+    if not replied_to_notice and not any(h in text for h in _APPEAL_HINTS):
+        try:
+            if not await llm_client.detect_appeal(text):
+                return False
+        except Exception as e:  # noqa: BLE001
+            logger.debug("申訴意圖判斷失敗（當成不是）：%s", e)
+            return False
+        logger.info("⚖️ 模型認出這是申訴 │ %s：%s",
+                    message.author.display_name, text[:60])
+
+    await message.reply(
+        f"你是說**舉發 #{case.id}** 那次的處置嗎？我可以幫你申訴 ⚖️\n"
+        f"-# 事由是「{case.subject[:80]}」。\n"
+        f"按下面的話，我會把你剛剛說的當成申訴理由重新看一次 ——"
+        f"**申訴不會讓處置變重**。",
+        view=AppealConfirmView(case.id, text), mention_author=False)
+    return True
+
+
+class AppealAddWitnessModal(discord.ui.Modal):
+    """申訴送出之後才想到「那個誰也在場」。"""
+
+    def __init__(self, case_id: int) -> None:
+        super().__init__(title="補充證人")
+        self.case_id = case_id
+        self.add_item(discord.ui.InputText(
+            label="誰當時也在場？",
+            style=discord.InputTextStyle.long,
+            placeholder="打名字就好，例如：Momo　或　「Momo 當時也在」",
+            max_length=300, required=True))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        case = moderation.get_case(self.case_id)
+        appeal = moderation.appeal_of(self.case_id) if case else None
+        if case is None or appeal is None:
+            await interaction.followup.send("找不到那件申訴。", ephemeral=True)
+            return
+        if appeal.decided:
+            await interaction.followup.send(
+                "那件申訴已經有結果了 🌸\n-# 還有新的情況的話，直接跟管理員說。",
+                ephemeral=True)
+            return
+
+        text = (self.children[0].value or "").strip()
+        guild = bot.get_guild(case.guild_id)
+        channel = bot.get_channel(case.channel_id) if case.channel_id else None
+        found = []
+        with contextlib.suppress(Exception):
+            found = await moderation.find_witnesses_ai(
+                guild, channel, text, interaction.user,
+                exclude_ids=(case.reporter_id, case.target_id),
+                explicit=True)      # 他直接打了名字 → 認真去找這個名字
+
+        # 模型挑不出來的話，退回「名字像的都列出來讓他點」——
+        # 直接回「找不到」等於把問題丟回給他，而他已經照實打了名字。
+        if not found and guild is not None:
+            with contextlib.suppress(Exception):
+                members = await moderation.search_members(guild, text)
+                found = [moderation.Guess(m, "名字符合你打的", False)
+                         for m in members
+                         if m.id not in (case.reporter_id, case.target_id,
+                                         interaction.user.id)][:5]
+        if not found:
+            await interaction.followup.send(
+                f"我在這個伺服器裡找不到叫「{text[:20]}」的人 🥲\n"
+                "-# 可以打他的完整暱稱，或直接 @ 他一次（在伺服器裡任何頻道都行），"
+                "我就認得出來了。",
+                ephemeral=True)
+            return
+
+        # **一律讓他點一下確認是哪一位。**
+        # 「Momo」可能同時對到 MOMO、Momoko、Momiji —— 問錯人的話，
+        # 一個完全不相干的人會收到「你當時在場嗎」。
+        await interaction.followup.send(
+            "你說的是這位嗎？點一下我就去問他 ⚖️",
+            view=AppealPickWitnessView(case.id, found[:5]), ephemeral=True)
+
+
+class AppealPickWitnessView(discord.ui.View):
+    """名字對到好幾個人時，讓他點是哪一位。"""
+
+    def __init__(self, case_id: int, found: list) -> None:
+        super().__init__(timeout=600)
+        self.case_id = case_id
+        for g in found:
+            self.add_item(self._btn(g))
+
+    def _btn(self, guess) -> discord.ui.Button:
+        btn = discord.ui.Button(label=_who(guess.member)[:80],
+                                style=discord.ButtonStyle.secondary)
+
+        async def go(interaction: discord.Interaction) -> None:
+            await interaction.response.defer(ephemeral=True)
+            case = moderation.get_case(self.case_id)
+            appeal = moderation.appeal_of(self.case_id) if case else None
+            if case is None or appeal is None or appeal.decided:
+                await interaction.followup.send("那件申訴已經結束了 🌸",
+                                                ephemeral=True)
+                return
+            if moderation.role_of(case, guess.member.id) == moderation.APPEAL_WITNESS:
+                await interaction.followup.send(
+                    f"**{_who(guess.member)}** 我已經問過了 🌸", ephemeral=True)
+                return
+            ok = await moderation.ask(bot, case, guess.member,
+                                      moderation.APPEAL_WITNESS)
+            await interaction.followup.send(
+                (f"好，我去問 **{_who(guess.member)}** 了 ⚖️\n"
+                 "-# 收到他的說法之後我會**重新看一次**，結果私訊你。")
+                if ok else
+                f"**{_who(guess.member)}** 關閉了私訊，我問不到他 🥲\n"
+                "-# 這件事我會如實寫在給管理員的卡片上。",
+                ephemeral=True)
+            fresh = moderation.get_case(case.id) or case
+            await moderation.refresh_appeal(
+                bot, fresh, moderation.appeal_of(case.id) or appeal)
+            await _sync_case(case.id)
+
+        btn.callback = go
+        return btn
+
+
+class AppealAddWitnessView(discord.ui.View):
+    """「補充證人」。**持久化** —— 他可能隔天才想到誰在場，
+    而那時候原本那個臨時畫面早就死了。"""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="＋ 補充證人", style=discord.ButtonStyle.secondary,
+                       custom_id="mod:appeal:addwit")
+    async def add(self, _b: discord.ui.Button,
+                  interaction: discord.Interaction) -> None:
+        got = moderation.appeal_status_for(interaction.user.id)
+        if got is None:
+            await interaction.response.send_message(
+                "你目前沒有進行中的申訴 🌸", ephemeral=True)
+            return
+        case, appeal = got
+        if appeal.decided:
+            await interaction.response.send_message(
+                f"那件申訴已經有結果了：{moderation.appeal_progress(case, appeal)}",
+                ephemeral=True)
+            return
+        await interaction.response.send_modal(AppealAddWitnessModal(case.id))
+
+
+async def _appeal_entry(interaction_or_ctx, user, *, send_modal, respond) -> None:
+    """respond(text, view=None) —— 呼叫端要能帶 view（補充證人那顆按鈕）。"""
+    """按下「我要申訴」／`/appeal` 之後的分流。
+
+    **三種情況要講不一樣的話。** 一開始三種都回「你目前沒有可以申訴的處置」，
+    結果他明明剛剛才申訴過，看到的卻是「你沒有東西可以申訴」——
+    那會讓人以為剛剛寫的東西根本沒送出去（實測就是這樣）。
+    """
+    case = moderation.appealable_for(user.id)
+    if case is not None:
+        await send_modal(AppealModal(case.id))
+        return
+
+    got = moderation.appeal_status_for(user.id)
+    if got is None:
+        await respond("你目前沒有可以申訴的處置 🌸\n"
+                      "-# 已經超過期限的話，請直接跟管理員說。")
+        return
+
+    old_case, appeal = got
+    if appeal.decided:
+        await respond(
+            f"這件事你已經申訴過了（舉發 #{old_case.id}）⚖️\n"
+            f"{moderation.appeal_progress(old_case, appeal)}\n"
+            "-# 還有新的情況的話，直接跟管理員說。")
+        return
+
+    await respond(
+        f"**你的申訴我收到了**（舉發 #{old_case.id}）⚖️\n"
+        f"{moderation.appeal_progress(old_case, appeal)}\n"
+        f"-# 你寫的是：「{appeal.reason[:80]}」\n"
+        "有結果我會私訊你，不用再按一次。"
+        "想到還有誰在場的話，按下面補上去。",
+        view=AppealAddWitnessView())
+
+
+class AppealModal(discord.ui.Modal):
+    """申訴要寫的那段話。"""
+
+    def __init__(self, case_id: int) -> None:
+        super().__init__(title="我要申訴")
+        self.case_id = case_id
+        self.add_item(discord.ui.InputText(
+            label="為什麼你覺得判斷有誤？",
+            style=discord.InputTextStyle.long,
+            placeholder="當時的前後文、有沒有什麼是我不知道的。",
+            max_length=1200, required=True))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        text = (self.children[0].value or "").strip()
+
+        case = moderation.get_case(self.case_id)
+        if case is None:
+            await interaction.followup.send("找不到那件處置。", ephemeral=True)
+            return
+        check = moderation.may_appeal(case, interaction.user.id)
+        if not check.allowed:
+            await interaction.followup.send(f"沒辦法受理：{check.reason}",
+                                            ephemeral=True)
+            return
+
+        # **先把申訴存下來，再問證人。**
+        #
+        # 原本是等他按「開始複審」才建 —— 結果那個畫面只要死掉（機器人重啟、
+        # 逾時、他關掉），他打的那段理由就整個消失，而他以為自己已經申訴了。
+        # 實測就發生過：他寫完理由，我在那分鐘重啟部署，資料庫裡一筆都沒有。
+        appeal = moderation.open_appeal(case.id, interaction.user.id, text)
+
+        # **建立當下就通知管理員。**
+        #
+        # 原本是複審跑完才貼卡片，結果他寫完之後沒按「開始複審」（或那個畫面死了），
+        # 管理頻道那邊**完全看不到有人在申訴** —— 連那張舉發卡都沒有任何變化。
+        # 對被處置的人來說，那等於他的申訴從來沒有存在過。
+        with contextlib.suppress(Exception):
+            await moderation.post_appeal(bot, case, appeal)
+            await _sync_case(case.id)
+
+        # 接著問有沒有人可以作證 —— 申訴最常見的新證據就是「當時還有誰在場」。
+        # **名字直接從他寫的那段話裡認**（「阿明看到了」）：會來申訴的人
+        # 多半正在氣頭上，再叫他從幾百人的選單裡翻出那個人，他就不弄了。
+        #
+        # 要用**案子所在的伺服器**：申訴多半是在私訊裡按的，
+        # 那裡 interaction.guild 是 None，成員也查不到。
+        guild = bot.get_guild(case.guild_id)
+        channel = bot.get_channel(case.channel_id) if case.channel_id else None
+
+        found = []
+        with contextlib.suppress(Exception):
+            found = await moderation.find_witnesses_ai(
+                guild, channel, text, interaction.user,
+                exclude_ids=(case.reporter_id,))
+
+        hint = ("我從你的描述看到這幾個人可能在場，按一下就加進去："
+                if found else
+                "有人能說明前後文的話，按「✍️ 打名字給我」跟我說是誰。")
+        await interaction.followup.send(
+            f"收到了，你的申訴我記下來了 ⚖️（#{appeal.id}）\n"
+            f"**當時還有誰在場嗎？**\n{hint}\n"
+            "-# 沒有的話直接按「開始複審」。**沒按也沒關係**，"
+            "過幾分鐘我會自己開始看。",
+            view=AppealWitnessView(self.case_id, text, found, guild=guild,
+                                   channel=channel,
+                                   in_dm=interaction.guild is None),
+            ephemeral=True)
+
+
+class WitnessNameModal(discord.ui.Modal):
+    """打名字說「誰當時在場」。
+
+    私訊裡挑不到人（成員選單只看得到自己和奈奈），所以這是那邊唯一的路。
+    打進來的名字交給模型去對 —— 他會打綽號、打一半、打拆開的字，
+    而那正是模型比字串比對強的地方。
+    """
+
+    def __init__(self, parent) -> None:
+        super().__init__(title="誰當時在場？")
+        self.parent = parent
+        self.add_item(discord.ui.InputText(
+            label="他們的名字（一行一個，或直接寫一句話）",
+            style=discord.InputTextStyle.long,
+            placeholder="例如：阿明、小美　或　「阿明跟小美當時都在」",
+            max_length=300, required=True))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        text = (self.children[0].value or "").strip()
+        case = moderation.get_case(self.parent.case_id)
+
+        found = []
+        with contextlib.suppress(Exception):
+            found = await moderation.find_witnesses_ai(
+                self.parent.guild, self.parent.channel, text, interaction.user,
+                exclude_ids=((case.reporter_id,) if case else ()))
+        if not found:
+            await interaction.followup.send(
+                "我在這個伺服器裡找不到你說的人 🥲\n"
+                "-# 可以換個講法（例如他的完整暱稱），或直接按「開始複審」，"
+                "你寫的理由我一樣會交上去。", ephemeral=True)
+            return
+
+        added = []
+        for g in found:
+            if g.member not in self.parent.witnesses:
+                self.parent.witnesses.append(g.member)
+                added.append(_who(g.member))
+        await interaction.followup.send(
+            f"好，我會問 **{'、'.join(added)}** 🌸\n"
+            f"-# 不是他們的話再打一次名字，或直接按「開始複審」。",
+            ephemeral=True)
+
+
+class AppealWitnessView(discord.ui.View):
+    """申訴時加證人。"""
+
+    def __init__(self, case_id: int, reason: str,
+                 found: list | None = None, *, guild=None, channel=None) -> None:
+        super().__init__(timeout=600)
+        self.case_id, self.reason = case_id, reason
+        self.guild, self.channel = guild, channel
+        self.witnesses: list = []
+        for g in (found or [])[:3]:
+            self.add_item(self._found_btn(g))
+
+        # **私訊裡的成員選單只挑得到自己和奈奈**，等於沒用 ——
+        # 而申訴幾乎都是在私訊裡按的。所以那裡改成用打字的。
+        if guild is None:
+            self.remove_item(self.pick)
+
+    def _found_btn(self, guess) -> discord.ui.Button:
+        """模型從他的描述裡認出來的人。一律要他按一下確認 ——
+        認錯人的話，一個沒關係的人會收到「你當時在場嗎」。"""
+        btn = discord.ui.Button(label=f"＋{_who(guess.member)}"[:80],
+                                style=discord.ButtonStyle.secondary, row=1)
+
+        async def go(interaction: discord.Interaction) -> None:
+            if guess.member not in self.witnesses:
+                self.witnesses.append(guess.member)
+            await interaction.response.send_message(
+                f"好，我會問 **{_who(guess.member)}** 🌸", ephemeral=True)
+
+        btn.callback = go
+        return btn
+
+    @discord.ui.user_select(placeholder="當時還有誰在場？（可選，最多 3 位）",
+                            min_values=0, max_values=3)
+    async def pick(self, select: discord.ui.Select,
+                   interaction: discord.Interaction) -> None:
+        case = moderation.get_case(self.case_id)
+        skip = {interaction.user.id} | ({case.reporter_id} if case else set())
+        self.witnesses = [u for u in select.values
+                          if not getattr(u, "bot", False) and u.id not in skip]
+        names = "、".join(_who(u) for u in self.witnesses) or "（沒有）"
+        await interaction.response.send_message(f"證人：{names}", ephemeral=True)
+
+    @discord.ui.button(label="✍️ 打名字給我", style=discord.ButtonStyle.secondary,
+                       row=2)
+    async def by_name(self, _b: discord.ui.Button,
+                      interaction: discord.Interaction):
+        await interaction.response.send_modal(WitnessNameModal(self))
+
+    @discord.ui.button(label="⚖️ 開始複審", style=discord.ButtonStyle.primary,
+                       row=2)
+    async def go(self, _b: discord.ui.Button, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        for c in self.children:
+            c.disabled = True
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.edit_original_response(view=self)
+        await _run_appeal(interaction, self.case_id, self.reason,
+                          witnesses=self.witnesses)
+
+
+class AppealButton(discord.ui.View):
+    """處置通知私訊底下的「要不要申訴」。**持久化**（他可能過幾天才想申訴）。
+
+    為什麼要**主動問**而不是寫在小字裡：被處置的當下人是慌的，
+    那種時候沒有人會去讀註解、更不會去查有沒有 `/appeal` 這種指令。
+    把問題直接擺在他面前，他才知道這件事還有得談。
+    """
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="⚖️ 我要申訴", style=discord.ButtonStyle.primary,
+                       custom_id="mod:appeal:open")
+    async def open_appeal(self, _b: discord.ui.Button,
+                          interaction: discord.Interaction) -> None:
+        await _appeal_entry(
+            interaction, interaction.user,
+            send_modal=interaction.response.send_modal,
+            respond=lambda t, view=None: interaction.response.send_message(
+                t, view=view, ephemeral=True) if view is not None
+            else interaction.response.send_message(t, ephemeral=True))
+
+    @discord.ui.button(label="沒有，我知道了", style=discord.ButtonStyle.secondary,
+                       custom_id="mod:appeal:ack")
+    async def ack(self, _b: discord.ui.Button,
+                  interaction: discord.Interaction) -> None:
+        """他接受了。按鈕收起來，但**申訴的路不關** ——
+        人常常是過了一晚才想清楚自己想講什麼。"""
+        for c in self.children:
+            c.disabled = True
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.response.edit_message(view=self)
+        with contextlib.suppress(discord.HTTPException):
+            await interaction.followup.send(
+                f"好 🌸 之後改變想法的話，隨時用 `/appeal`，"
+                f"或直接在這裡跟我說也可以"
+                f"（{config.MOD_APPEAL_WINDOW_DAYS} 天內都算）。",
+                ephemeral=True)
+
+
+async def _run_appeal(interaction: discord.Interaction, case_id: int,
+                      reason: str, witnesses: list | None = None) -> None:
+    """跑一次申訴：複審 → 能自動生效就生效，否則交給管理員。"""
+    case = moderation.get_case(case_id)
+    if case is None:
+        await interaction.followup.send("找不到那件處置。", ephemeral=True)
+        return
+    check = moderation.may_appeal(case, interaction.user.id)
+    if not check.allowed:
+        await interaction.followup.send(f"沒辦法受理：{check.reason}", ephemeral=True)
+        return
+
+    appeal = moderation.open_appeal(case.id, interaction.user.id, reason)
+
+    asked = []
+    for w in (witnesses or [])[:config.MOD_MAX_WITNESSES]:
+        if await moderation.ask(bot, case, w, moderation.APPEAL_WITNESS):
+            asked.append(w.display_name)
+    if asked:
+        # **不能在證人回覆之前就複審** —— 那等於把他找來的證據丟掉
+        await interaction.followup.send(
+            f"我去問 {'、'.join(asked)} 了 ⚖️\n"
+            f"收到他們的說法之後我會一起重新看，結果私訊你。", ephemeral=True)
+        fresh_case = moderation.get_case(case.id) or case
+        fresh_appeal = moderation.appeal_of(case.id) or appeal
+        if fresh_appeal.staff_message_id:
+            await moderation.refresh_appeal(bot, fresh_case, fresh_appeal)
+        else:
+            await moderation.post_appeal(bot, fresh_case, fresh_appeal)
+        return
+
+    result, why, confidence = await moderation.review_appeal(case, appeal)
+    auto = moderation.may_auto_appeal(case, result, confidence)
+
+    if auto.allowed:
+        did = await moderation.apply_appeal(bot, case, result, by=0)
+        moderation.decide_appeal(appeal.id, result, by=0)
+        label = moderation._APPEAL_LABEL.get(result, result)
+        await interaction.followup.send(
+            f"我重新看過了，**{label}** ⚖️\n{why}\n-# {did}", ephemeral=True)
+        await _sync_case(case.id)
+    else:
+        await interaction.followup.send(
+            "收到了，我把你的說法和我重新看過的結果一起交給管理員了 ⚖️\n"
+            f"-# {why}\n處理完我會私訊你。", ephemeral=True)
+
+    fresh_case = moderation.get_case(case.id) or case
+    fresh_appeal = moderation.appeal_of(case.id) or appeal
+    if fresh_appeal.staff_message_id:
+        await moderation.refresh_appeal(bot, fresh_case, fresh_appeal)
+    else:
+        await moderation.post_appeal(bot, fresh_case, fresh_appeal)
+    await _sync_case(case.id)
+
+
+async def _finish_appeal(case_id: int) -> None:
+    """申訴證人都回覆了（或問不到）→ 複審並把結果送出去。"""
+    case = moderation.get_case(case_id)
+    appeal = moderation.appeal_of(case_id)
+    if case is None or appeal is None or appeal.decided:
+        return
+
+    result, why, confidence = await moderation.review_appeal(case, appeal)
+    auto = moderation.may_auto_appeal(case, result, confidence)
+    did = ""
+    if auto.allowed:
+        did = await moderation.apply_appeal(bot, case, result, by=0)
+        moderation.decide_appeal(appeal.id, result, by=0)
+
+    user = bot.get_user(appeal.user_id)
+    if user is not None:
+        label = moderation._APPEAL_LABEL.get(result, result)
+        text = (f"⚖️ 我重新看過了（含你找的證人說法）：**{label}**\n{why}"
+                + (f"\n-# {did}" if did else
+                   "\n-# 我把結果交給管理員了，他們決定之後我會再跟你說。"))
+        with contextlib.suppress(discord.HTTPException):
+            dm = user.dm_channel or await user.create_dm()
+            # 還沒定案就還能補證人 —— 補進來我會重新看一次
+            await dm.send(text, view=(AppealAddWitnessView()
+                                      if not did else None))
+
+    fresh_case = moderation.get_case(case_id) or case
+    fresh_appeal = moderation.appeal_of(case_id) or appeal
+    if fresh_appeal.staff_message_id:
+        await moderation.refresh_appeal(bot, fresh_case, fresh_appeal)
+    else:
+        await moderation.post_appeal(bot, fresh_case, fresh_appeal)
+
+
+async def _appeal_done(case_id: int, result: str, did: str) -> None:
+    """管理員按完申訴的按鈕 → 告訴申訴的人結果。
+
+    **不論結果都要講。** 申訴之後沒有下文，比一開始就不能申訴更傷人。
+    """
+    case = moderation.get_case(case_id)
+    appeal = moderation.appeal_of(case_id)
+    if case is None or appeal is None:
+        return
+    user = bot.get_user(appeal.user_id)
+    if user is None:
+        return
+    label = moderation._APPEAL_LABEL.get(result, result)
+    text = (f"⚖️ 你的申訴管理員看過了：**{label}**\n"
+            + (f"-# {did}" if result != moderation.APPEAL_KEEP else
+               "-# 原本的處置維持。還有新的情況再跟我說。"))
+    with contextlib.suppress(discord.HTTPException):
+        dm = user.dm_channel or await user.create_dm()
+        await dm.send(text)
+    await _sync_case(case_id)
+
+
+@bot.slash_command(name="appeal", description="對處置提出申訴 ⚖️")
+async def slash_appeal(ctx: discord.ApplicationContext):
+    await _appeal_entry(
+        ctx, ctx.author, send_modal=ctx.send_modal,
+        respond=lambda t, view=None: ctx.respond(t, view=view, ephemeral=True)
+        if view is not None else ctx.respond(t, ephemeral=True))
 
 
 mod_group = bot.create_group("mod", "警告與舉發 ⚠️")
@@ -3757,7 +5543,11 @@ async def mod_unwarn(ctx: discord.ApplicationContext, 編號: int, 解除處置:
     text = f"↩ 已撤銷警告 `#{w.id}`（<@{w.user_id}> 剩 **{points} 點**）"
 
     if 解除處置 == "要":
-        aid = moderation.last_action(ctx.guild_id, w.user_id)
+        # 那筆警告如果來自某件舉發，就只解除那件造成的處置；
+        # 管理員自己下的警告（沒有案子）才看最近一次。
+        aid = moderation.last_action(ctx.guild_id, w.user_id, case_id=w.case_id) \
+            or (moderation.last_action(ctx.guild_id, w.user_id)
+                if w.case_id is None else None)
         if aid:
             text += "\n→ " + await moderation.undo_action(ctx.guild, aid, ctx.author.id)
     await ctx.respond(text)
@@ -3796,6 +5586,19 @@ async def mod_ladder(ctx: discord.ApplicationContext, 點數: int, 處置: str,
     await ctx.respond(embed=embed, ephemeral=True)
 
 
+@mod_group.command(name="ping_role", description="有事要管理員看時通知哪個身分組 🔔")
+@discord.default_permissions(administrator=True)
+@discord.option("role", type=discord.Role, required=False,
+                description="留空就取消通知")
+async def mod_ping_role(ctx: discord.ApplicationContext, role: discord.Role = None):
+    gconf.set(ctx.guild_id, "MOD_PING_ROLE_ID",
+              role.id if role else None, by=ctx.author.id)
+    await ctx.respond(
+        (f"🔔 之後申訴、需要裁決的舉發會 @ {role.mention}。"
+         if role else "🔔 取消了，之後只會安靜地貼卡片。"),
+        ephemeral=True)
+
+
 @mod_group.command(name="cases", description="看還沒處理完的舉發 🚩")
 @discord.default_permissions(manage_messages=True)
 async def mod_cases(ctx: discord.ApplicationContext):
@@ -3814,15 +5617,38 @@ async def mod_cases(ctx: discord.ApplicationContext):
     await ctx.respond(embed=embed, ephemeral=True)
 
 
+@bot.slash_command(name="report_status", description="看你提出的舉發處理到哪了 🚩")
+async def slash_report_status(ctx: discord.ApplicationContext):
+    """舉發的人自己查進度。
+
+    這支指令的存在本身就是功能的一部分：檢舉之後最讓人放棄的不是結果不如意，
+    而是**完全不知道有沒有人在看**。
+    """
+    rows = moderation.cases_for(ctx.author.id, ctx.guild_id)
+    if not rows:
+        await ctx.respond(
+            "你目前沒有進行中的舉發 🌸\n"
+            "-# 要舉發的話用 `/report`，或右鍵那則訊息 →「🚩 舉發這則訊息」。",
+            ephemeral=True)
+        return
+
+    embeds = [moderation.progress_embed(c, ctx.author.id) for c in rows[:3]]
+    more = ("\n-# 你還有 %d 件比較舊的，需要的話跟管理員說。" % (len(rows) - 3)
+            if len(rows) > 3 else "")
+    await ctx.respond(content=more or None, embeds=embeds, ephemeral=True)
+
+
 @bot.slash_command(name="report", description="舉發某個人的行為 🚩")
-@discord.option("member", type=discord.Member, description="你要舉發誰")
-@discord.option("事由", description="發生了什麼事")
+@discord.option("事由", description="發生了什麼事（講得出名字我就自己認得出是誰）")
+@discord.option("member", type=discord.Member, required=False,
+                description="要舉發誰（不填的話我從事由裡找）")
 @discord.option("證人1", type=discord.Member, required=False,
                 description="當時在場的人（我會分別私訊問他們）")
 @discord.option("證人2", type=discord.Member, required=False, description="（選填）")
 @discord.option("證人3", type=discord.Member, required=False, description="（選填）")
-async def slash_report(ctx: discord.ApplicationContext, member: discord.Member,
-                       事由: str, 證人1: discord.Member = None,
+async def slash_report(ctx: discord.ApplicationContext, 事由: str,
+                       member: discord.Member = None,
+                       證人1: discord.Member = None,
                        證人2: discord.Member = None, 證人3: discord.Member = None):
     if ctx.guild is None:
         await ctx.respond("這個指令要在伺服器裡用 🌸", ephemeral=True)
@@ -3831,6 +5657,15 @@ async def slash_report(ctx: discord.ApplicationContext, member: discord.Member,
         await ctx.respond("這個伺服器沒有開啟舉發功能。", ephemeral=True)
         return
     await ctx.defer(ephemeral=True)
+
+    if member is None:
+        # 沒指定人 → 從事由裡認（認不出來會請他挑）
+        await _report_resolve_target(
+            guild=ctx.guild, author=ctx.author, channel_id=ctx.channel_id,
+            channel=ctx.channel, subject=事由, interaction=ctx.interaction,
+            send=lambda **kw: ctx.followup.send(ephemeral=True, **kw),
+            respond=lambda t: ctx.followup.send(t, ephemeral=True))
+        return
 
     witnesses = [w for w in (證人1, 證人2, 證人3)
                  if w and not w.bot and w.id not in (ctx.author.id, member.id)]
@@ -3850,11 +5685,14 @@ async def report_message_cmd(ctx: discord.ApplicationContext,
     if message.author.id == ctx.author.id:
         await ctx.respond("那是你自己的訊息喔 🌸", ephemeral=True)
         return
-    await ctx.send_modal(ReportModal(message))
+    await ctx.send_modal(CaseReportModal(message))
 
 
-class ReportModal(discord.ui.Modal):
+class CaseReportModal(discord.ui.Modal):
     """右鍵舉發時問「發生什麼事」。
+
+    **名字不能跟客服單那個 ReportModal 一樣** —— 同名的話後定義的會把前面的
+    蓋掉，右鍵「回報這則訊息」會靜靜地跑成舉發流程。
 
     一定要問：只有原文沒有前因後果的話，管理員看不出哪裡有問題 ——
     同一句話在不同脈絡裡可能是玩笑也可能是攻擊。
@@ -4199,6 +6037,194 @@ async def settings_ticket_status(ctx: discord.ApplicationContext):
     await ctx.respond(embed=embed, ephemeral=True)
 
 
+@settings_group.command(name="rule_guard", description="版規守門（自傷相關貼文）🛡️")
+@discord.default_permissions(administrator=True)
+@discord.option("開關", description="關掉的話她只會判斷危險訊息，不會動任何貼文",
+                choices=["開", "關"])
+async def settings_rule_guard(ctx: discord.ApplicationContext, 開關: str):
+    on = 開關 == "開"
+    gconf.set(ctx.guild_id, "RULE_GUARD_ENABLED", on, by=ctx.author.id)
+    logger.info("🛡️ 版規守門：%s │ %s │ %s", 開關,
+                ctx.guild.name if ctx.guild else "?", ctx.author.display_name)
+
+    embed = discord.Embed(
+        title="🛡️ 版規守門" + ("已開啟" if on else "已關閉"),
+        description=("談自己的痛苦不會被動；把自傷變成邀請、教學或炫耀的才會。"
+                     if on else "她不會再自己移除任何貼文。"),
+        color=0x00CC66 if on else 0x99AAB5)
+    if on:
+        embed.add_field(
+            name="她會怎麼做",
+            value=f"• **明確違規**（信心 ≥ "
+                  f"{config.RULE_GUARD_MIN_CONFIDENCE:.0%}）→ 移除、"
+                  f"在頻道留一句、私訊他怎麼改寫就能重發\n"
+                  f"• **說不準** → **不刪**，到管理頻道開投票"
+                  f"（{config.RULE_GUARD_VOTES_NEEDED} 票成案，"
+                  f"{config.RULE_GUARD_VOTE_HOURS} 小時沒人投就保留）\n"
+                  f"• 只是在求助 → 完全不動",
+            inline=False)
+        embed.add_field(
+            name="弄錯了怎麼辦",
+            value="他可以按「↩ 我覺得弄錯了」說明原因 → 管理員按放回去，"
+                  "**連圖片一起重貼**，而且我會學起來不再擋類似的寫法。",
+            inline=False)
+        embed.add_field(
+            name="紅線",
+            value=f"管理員的貼文不自動刪 · 受保護頻道不動 · "
+                  f"同一個人一小時最多 {config.RULE_GUARD_MAX_PER_HOUR} 則 · "
+                  f"刪之前一定先備份（含圖片本體）",
+            inline=False)
+        embed.add_field(name="版規內容",
+                        value="用 `/prompt edit 項目:版規` 改成你社群的規則。",
+                        inline=False)
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@settings_group.command(name="rule_channel", description="版規投票要貼到哪 🛡️")
+@discord.default_permissions(administrator=True)
+@discord.option("channel", type=discord.TextChannel,
+                description="說不準的貼文會在這裡開投票")
+async def settings_rule_channel(ctx: discord.ApplicationContext,
+                                channel: discord.TextChannel):
+    gconf.set(ctx.guild_id, "RULE_VOTE_CHANNEL_ID", channel.id, by=ctx.author.id)
+    await ctx.respond(
+        f"🛡️ 版規的投票與通知會貼到 {channel.mention}。\n"
+        f"-# 明確違規的移除通知也會貼在這裡（附「↩ 放回去」）。",
+        ephemeral=True)
+
+
+@settings_group.command(name="speak_up", description="她什麼時候會自己開口（加入話題／自動科普）🎈")
+@discord.default_permissions(administrator=True)
+@discord.option("項目", description="要調哪一個",
+                choices=["加入話題", "自動科普", "兩個都"])
+@discord.option("開關", description="開或關", choices=["開", "關"])
+async def settings_speak_up(ctx: discord.ApplicationContext, 項目: str, 開關: str):
+    """「沒人叫她，她自己講話」的兩個開關。
+
+    合成一個指令是因為 Discord 一個指令群組最多 25 個子指令 ——
+    而這兩件事本來就是同一類：她什麼時候可以自己開口。
+    """
+    on = 開關 == "開"
+    keys = {"加入話題": ["CHIME_ENABLED"], "自動科普": ["EXPLAIN_ENABLED"],
+            "兩個都": ["CHIME_ENABLED", "EXPLAIN_ENABLED"]}[項目]
+    for k in keys:
+        gconf.set(ctx.guild_id, k, on, by=ctx.author.id)
+    logger.info("🎈 %s：%s │ %s │ 設定者 %s", 項目, 開關,
+                ctx.guild.name if ctx.guild else "?", ctx.author.display_name)
+
+    embed = discord.Embed(
+        title=f"{'🎈' if 項目 != '自動科普' else '🔍'} {項目}"
+              + ("已開啟" if on else "已關閉"),
+        color=0x00CC66 if on else 0x99AAB5,
+        description=("**被叫到時一樣會回**，有人需要關心時也照常 —— "
+                     "這裡只調「沒人叫她、她自己開口」的部分。"))
+
+    if "CHIME_ENABLED" in keys:
+        embed.add_field(
+            name="🎈 加入話題" + ("：開" if on else "：關"),
+            value=("大家在慶生、恭喜人、過節、在鬧的時候跟著說一句。\n"
+                   f"同頻道 {config.CHIME_CHANNEL_COOLDOWN_S // 60} 分鐘最多一次、"
+                   f"一天 {config.CHIME_MAX_PER_DAY} 次。\n"
+                   "**抱怨、吵架、壞消息、政治一律不參與。**"
+                   if on else "她不會再自己加入話題。"),
+            inline=False)
+    if "EXPLAIN_ENABLED" in keys:
+        embed.add_field(
+            name="🔍 自動科普" + ("：開" if on else "：關"),
+            value=("有人問問題、或提到一個可以講清楚的知識點時，她自己補一段。\n"
+                   f"同頻道 {config.EXPLAIN_CHANNEL_COOLDOWN_S // 60} 分鐘最多一次、"
+                   f"一天 {config.EXPLAIN_MAX_PER_DAY} 次，{config.EXPLAIN_MAX_CHARS} 字以內。\n"
+                   "**沒把握的題目會先上網查過再講**；前面有人答過了就不插嘴。\n"
+                   "用藥、劑量、診斷、法律、投資、政治**不碰**。"
+                   if on else "她不會再自己補充說明。"),
+            inline=False)
+    if on:
+        embed.set_footer(text="不會多花模型：這兩個判斷都跟情緒偵測同一次完成")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+@settings_group.command(name="checkin", description="這個伺服器要不要讓奈奈主動關心 💛")
+@discord.default_permissions(administrator=True)
+@discord.option("開關", description="關掉之後她不會再自己跑來找人", choices=["開", "關"])
+async def settings_checkin(ctx: discord.ApplicationContext, 開關: str):
+    on = 開關 == "開"
+    gconf.set(ctx.guild_id, "AUTO_CHECKIN_ENABLED", on, by=ctx.author.id)
+    logger.info("💛 主動關心：%s │ %s │ 設定者 %s", 開關,
+                ctx.guild.name if ctx.guild else "?", ctx.author.display_name)
+
+    embed = discord.Embed(
+        title="💛 主動關心" + ("已開啟" if on else "已關閉"),
+        description=("她會在偵測到有人心情不好之後，挑對方平常在線的時段"
+                     "回頭關心一次。" if on else
+                     "她不會再自己跑來找人了。**別人傳訊息給她時她一樣會回**，"
+                     "只是不會主動開話題。"),
+        color=0x00CC66 if on else 0x99AAB5)
+    if on:
+        embed.add_field(
+            name="她本來就不會亂送",
+            value=f"• 同一個人 {config.AUTO_CHECKIN_MIN_GAP_DAYS} 天內只會一次\n"
+                  f"• 他正在線上聊天就跳過（那時候主動關心是打擾）\n"
+                  f"• 每個人都可以自己說「不要主動找我」把自己關掉",
+            inline=False)
+    embed.set_footer(text="這是這個伺服器的設定，不影響其他伺服器")
+    await ctx.respond(embed=embed, ephemeral=True)
+
+
+checkin_group = bot.create_group("checkin", "奈奈要不要主動來找你 💛")
+
+
+@checkin_group.command(name="off", description="以後不要主動來找我 🚫")
+async def checkin_off(ctx: discord.ApplicationContext):
+    """關掉**自己**的主動關心。
+
+    跟跟她說「不要主動找我」是同一件事（見 agent._tool_checkin_off）——
+    只是有些人不知道可以用講的，或者不想在對話裡開這個話題。
+    """
+    items = [r for r in await reminders.list_for(ctx.author.id)
+             if r.kind in ("checkin", "auto_checkin")]
+    for r in items:
+        await reminders.cancel(ctx.author.id, r.id)
+    await reminders.set_auto_checkin(ctx.author.id, False)
+    logger.info("💛 關閉主動關心（指令）│ user=%d │ 取消 %d 個",
+                ctx.author.id, len(items))
+
+    await ctx.respond(
+        "好，我以後不會主動來找你了 🌸"
+        + (f"\n-# 順便取消了已經排好的 {len(items)} 個關心。" if items else "")
+        + "\n-# 你想聊的時候我隨時都在，`/checkin on` 可以再打開。",
+        ephemeral=True)
+
+
+@checkin_group.command(name="on", description="可以偶爾主動來找我 💛")
+async def checkin_on(ctx: discord.ApplicationContext):
+    await reminders.set_auto_checkin(ctx.author.id, True)
+    logger.info("💛 開啟主動關心（指令）│ user=%d", ctx.author.id)
+    await ctx.respond(
+        "好 💛 之後如果看到你心情不好，我會挑你方便的時間回頭問一下。\n"
+        f"-# 最多 {config.AUTO_CHECKIN_MIN_GAP_DAYS} 天一次，"
+        "你正在聊天的時候我不會插話。",
+        ephemeral=True)
+
+
+@checkin_group.command(name="status", description="看看目前的狀態 💛")
+async def checkin_status_cmd(ctx: discord.ApplicationContext):
+    enabled, last_pro, _seen = await reminders.get_prefs(ctx.author.id)
+    server_on = gconf.get(ctx.guild_id, "AUTO_CHECKIN_ENABLED")
+    pending = [r for r in await reminders.list_for(ctx.author.id)
+               if r.kind in ("checkin", "auto_checkin")]
+
+    lines = [f"**你的設定**：{'✅ 開著' if enabled else '🚫 關掉了'}"]
+    if ctx.guild is not None:
+        lines.append(f"**這個伺服器**：{'✅ 開著' if server_on else '🚫 管理員關掉了'}")
+    lines.append(f"**待送的關心**：{len(pending)} 個")
+    if last_pro:
+        lines.append(f"**上次主動找你**：{last_pro:%Y-%m-%d %H:%M}")
+    await ctx.respond(
+        "\n".join(lines) + "\n-# `/checkin off` 關掉、`/checkin on` 打開。"
+        "詳細的（活躍時段之類）可以用 `/checkin_status`。",
+        ephemeral=True)
+
+
 @settings_group.command(name="alert_channel", description="設定危險訊息警告頻道 🚨")
 @discord.default_permissions(administrator=True)
 @discord.option("channel", type=discord.TextChannel, description="選擇要接收危險訊息警告的頻道")
@@ -4331,6 +6357,12 @@ async def settings_view(ctx: discord.ApplicationContext):
             f"{'✅ 啟用' if getattr(config, 'REACTION_FOLLOW_ENABLED', True) else '❌ 停用'}\n"
             f"• 看得到被回覆的訊息: "
             f"{'✅ 啟用' if getattr(config, 'REPLY_CONTEXT_ENABLED', True) else '❌ 停用'}"
+            f"\n• 偶爾加入話題: "
+            f"{'✅ 啟用' if gconf.get(g, 'CHIME_ENABLED') else '❌ 停用'}"
+            f"{_mark('CHIME_ENABLED')}"
+            f"\n• 自動科普: "
+            f"{'✅ 啟用' if gconf.get(g, 'EXPLAIN_ENABLED') else '❌ 停用'}"
+            f"{_mark('EXPLAIN_ENABLED')}"
         ),
         inline=False,
     )
@@ -4527,14 +6559,24 @@ async def settings_emotion_threshold(
 @settings_group.command(name="reactions", description="設定奈奈要不要自己按表情回應訊息 🌸")
 @discord.default_permissions(administrator=True)
 @discord.option("enable", type=bool, description="True (幫訊息按表情) 或 False (完全不按)")
+@discord.option("節流", type=int, required=False,
+                description="0~100，預設 100（每則都讓 AI 判斷）。調低=先隨機跳過一些，省算力")
 async def settings_reactions(
     ctx: discord.ApplicationContext,
     enable: bool,
+    節流: int = None,
 ):
-    """設定自動表情回應（僅管理員）"""
+    """設定自動表情回應（僅管理員）
+
+    節流原本是獨立的 `/settings reaction_rate` —— 併進來是因為 Discord 一個
+    指令群組最多 25 個子指令，而這兩個本來就是同一個功能的兩個旋鈕。
+    """
     config.REACTION_ENABLED = enable
+    if 節流 is not None:
+        config.REACTION_PROBABILITY = max(0, min(100, 節流)) / 100
     config.save_settings()
-    logger.info("⚙️ 自動表情回應: %s │ 設定者: %s", enable, ctx.author.display_name)
+    logger.info("⚙️ 自動表情回應: %s（節流 %d%%）│ 設定者: %s", enable,
+                int(config.REACTION_PROBABILITY * 100), ctx.author.display_name)
 
     passive = int(config.REACTION_PROBABILITY * 100)
     await ctx.respond(
@@ -4551,7 +6593,8 @@ async def settings_reactions(
                     f"• 同一頻道 {config.REACTION_CHANNEL_WINDOW_S} 秒內最多回應 "
                     f"{config.REACTION_CHANNEL_MAX_IN_WINDOW} 則，最近的同類表情也會避開\n"
                     + (
-                        f"• 目前另外設了 {passive}% 節流（`/settings reaction_rate` 可調）\n"
+                        f"• 目前另外設了 {passive}% 節流"
+                        f"（這個指令的 `節流` 參數可調回 100）\n"
                         if passive < 100 else ""
                     )
                 )
@@ -4638,38 +6681,6 @@ async def settings_reaction_follow(
                 if enable else
                 "已**關閉**附和，別人按表情奈奈不會再跟著按。\n"
                 "（主動判斷要不要按表情的功能不受影響，用 `/settings reactions` 調）"
-            ),
-            color=0x00CC66,
-        ),
-        ephemeral=True,
-    )
-
-
-@settings_group.command(name="reaction_rate", description="限制多少比例的訊息會送去讓 AI 判斷 🎚️")
-@discord.default_permissions(administrator=True)
-@discord.option("percent", type=int, description="0~100，預設 100（每則都讓 AI 判斷）。調低=先隨機跳過一些，省算力")
-async def settings_reaction_rate(
-    ctx: discord.ApplicationContext,
-    percent: int,
-):
-    """設定多少比例的訊息會送去讓模型判斷要不要按表情（僅管理員）"""
-    percent = max(0, min(100, percent))
-    config.REACTION_PROBABILITY = percent / 100
-    config.save_settings()
-    logger.info("⚙️ 表情判斷節流: %d%% │ 設定者: %s", percent, ctx.author.display_name)
-
-    await ctx.respond(
-        embed=discord.Embed(
-            title="⚙️ 表情回應節流設定",
-            description=(
-                f"一般訊息有 **{percent}%** 會送去讓 AI 判斷要不要按表情。\n\n"
-                + (
-                    "*100% = 每則都判斷。要不要按仍然是 AI 決定的，"
-                    "它覺得不值得就不會按 —— 這個數字只是節流閥，"
-                    "算力吃緊的大群才需要調低。*"
-                    if percent == 100 else
-                    f"*剩下的 {100 - percent}% 會直接跳過（連判斷都不做）。*"
-                )
             ),
             color=0x00CC66,
         ),
@@ -5317,7 +7328,10 @@ async def deliver_reminders():
                 enabled, last_proactive, last_seen = await reminders.get_prefs(rem.user_id)
                 now = datetime.now()
                 skip = None
-                if not (config.AGENT_ENABLED and config.AUTO_CHECKIN_ENABLED):
+                # 投遞時再看一次：排的時候是開的，中間可能被關掉
+                _gid = getattr(getattr(target, "guild", None), "id", None)
+                if not (config.AGENT_ENABLED
+                        and gconf.get(_gid, "AUTO_CHECKIN_ENABLED")):
                     skip = "功能已關閉"
                 elif not enabled:
                     skip = "使用者已退出"

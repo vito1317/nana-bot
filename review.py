@@ -137,7 +137,6 @@ class ReviewManager:
 
 def extract_json(text: str) -> Optional[dict]:
     import json
-    import re
     # 移除 <think> 標籤和內文
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
     

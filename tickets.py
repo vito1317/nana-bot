@@ -1338,7 +1338,7 @@ def candidates_embed(candidates: list[Candidate]) -> discord.Embed:
         title="你說的是這一則嗎？",
         description=("我沒辦法從你的描述判斷是哪一則，這是最近的幾則訊息 —— "
                      "認得的話選一個，我就能直接處理。\n"
-                     "都不是的話按「都不是」，或是**把那則訊息轉發給我**。"
+                     "都不是的話按「都不是」，我會開一個討論串讓你把那則訊息轉發進來。"
                      if guessing else
                      "我找到這幾則，選一個我再幫你處理；都不是的話按「都不是」。"),
         color=0x5865F2,
@@ -1424,7 +1424,8 @@ class PanelView(discord.ui.View):
         rows = (all_for_staff(guild_id) if as_staff
                 else open_for_all(interaction.user.id, guild_id))
         await interaction.response.send_message(
-            embed=list_embed(rows, as_staff=as_staff, guild_id=guild_id), ephemeral=True)
+            embed=list_embed(rows, as_staff=as_staff, guild_id=guild_id,
+                             viewer_id=interaction.user.id), ephemeral=True)
 
 
 def panel_embed() -> discord.Embed:
@@ -1441,7 +1442,7 @@ def panel_embed() -> discord.Embed:
         value=("• 按下面的「🎫 開一張單」（按「📋 查看客服單」可以看進度）\n"
                "• 或用 `/ticket open` 指令\n"
                "• 想針對**某一則訊息**：右鍵（手機長按）那則訊息 → 應用程式 → "
-               "「回報這則訊息」，或直接把它轉發給我"),
+               "「回報這則訊息」"),
         inline=False,
     )
     embed.add_field(
@@ -1586,8 +1587,19 @@ _STATUS_LABEL = {
 }
 
 
+#: 舉發案件的摘要（main 啟動時掛上 moderation.list_lines）。
+#: 客服單模組不該認識舉發那一套，所以只留掛鉤。
+_case_lines = None
+
+
+def on_case_lines(callback) -> None:
+    global _case_lines
+    _case_lines = callback
+
+
 def list_embed(rows: list[Ticket], *, as_staff: bool,
-               guild_id: int | None = None) -> discord.Embed:
+               guild_id: int | None = None,
+               viewer_id: int | None = None) -> discord.Embed:
     """把單列成清單。
 
     管理員和一般使用者看到的是**不同的東西**，不是同一份的權限遮罩：
@@ -1612,7 +1624,16 @@ def list_embed(rows: list[Ticket], *, as_staff: bool,
             color=0xFFB7C5,
         )
 
-    if not rows:
+    # 舉發案件接在同一份清單裡 —— 對使用者來說那就是「我反映過的事」，
+    # 分兩個地方看等於把模組怎麼切的丟給他承擔。
+    cases: list[str] = []
+    if guild_id and _case_lines is not None:
+        try:
+            cases = _case_lines(guild_id, viewer_id, as_staff=as_staff)
+        except Exception:  # noqa: BLE001
+            cases = []
+
+    if not rows and not cases:
         embed.add_field(
             name="（空的）",
             value="目前沒有單。" if as_staff else "你還沒開過單 🌸",
@@ -1639,6 +1660,13 @@ def list_embed(rows: list[Ticket], *, as_staff: bool,
 
     if len(rows) > 10:
         embed.set_footer(text=f"只顯示最近 10 張，總共 {len(rows)} 張")
+
+    if cases:
+        embed.add_field(
+            name="🚩 舉發案件",
+            value="\n".join(cases)[:1000],
+            inline=False)
+
     return embed
 
 

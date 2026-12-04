@@ -14,6 +14,10 @@ focus_review.db*
 logs/
 recordings/
 
+# 版規守門刪訊息前備份下來的附件本體（圖片／檔案）。裡面是使用者被移除的
+# 貼文內容 —— 這個 repo 是公開的，絕對不能進去。
+guard_media/
+
 # npm 相依：package.json 和 lock 檔就夠了，1700 多個檔案不該進 repo
 activity/node_modules/
 

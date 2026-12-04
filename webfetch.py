@@ -32,6 +32,7 @@ from urllib.parse import urlparse, urlunparse
 import httpx
 
 import config
+import docreader
 
 logger = logging.getLogger("nana.webfetch")
 
@@ -183,15 +184,17 @@ async def fetch(url: str) -> Page:
     if err:
         return Page(url=url, title=url, error=err)
 
-    if "pdf" in ctype or final_url.lower().endswith(".pdf"):
-        import attachments
-        text, imgs, perr = await asyncio.to_thread(
-            attachments._read_pdf, raw, final_url.rsplit("/", 1)[-1] or "檔案.pdf"
-        )
-        if perr:
-            return Page(url=final_url, title=final_url, error=perr)
-        return Page(url=final_url, title=final_url.rsplit("/", 1)[-1] or final_url,
-                    text=text, images=imgs)
+    # 網址直接指向一份文件（PDF／Word／Excel／PPT／ODF／EPUB…）→ 讀它的內容，
+    # 不要把一包二進位當成網頁去剝 HTML
+    name = final_url.rsplit("/", 1)[-1].split("?")[0] or "檔案.pdf"
+    if "pdf" in ctype or docreader.is_document(name):
+        if not docreader.is_document(name):
+            name = name + ".pdf" if "." not in name else name
+        doc = await asyncio.to_thread(docreader.read, name, raw)
+        if doc.error:
+            return Page(url=final_url, title=final_url, error=doc.error)
+        return Page(url=final_url, title=name or final_url,
+                    text=doc.text, images=doc.images)
 
     if ctype.startswith("image/"):
         import base64

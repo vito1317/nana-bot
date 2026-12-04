@@ -152,34 +152,87 @@ async def generate_support_response(
 
 # ── Gemma 4 情緒偵測 ──────────────────────────────────
 
-async def detect_emotion(text: str, extra_system: str = "") -> Optional[dict]:
+
+def _detect_budget(guard_system: str, chime_system: str,
+                   explain_system: str = "") -> int:
+    """那一次判斷要留多少輸出空間。
+
+    搭便車的東西愈多，回來的 JSON 愈長 —— 不夠的話會被截斷，
+    整包 JSON 解析失敗，連最重要的情緒那半都一起沒了。
+    """
+    if guard_system:
+        return 900          # 版規那塊會回一整段要跟發文者說的話
+    if explain_system:
+        return 760          # 科普那塊還要回題目、要不要查資料、查什麼
+    if chime_system:
+        return 640
+    return 512
+
+
+async def detect_emotion(text: str, extra_system: str = "",
+                         guard_system: str = "",
+                         chime_system: str = "",
+                         explain_system: str = "",
+                         images: list[str] | None = None) -> Optional[dict]:
     """使用 Gemma 4 分析訊息的情緒，回傳 JSON dict。
 
-    開著自動表情回應時，同一次判斷會順便回 react / emojis 兩個欄位 ——
-    危險訊息偵測和表情判斷共用這一次呼叫，同一則訊息不會被檢測兩次。
+    **同一則訊息只打一次模型。** 這一次呼叫同時回：
+      • 情緒與危險訊號（原本就有）
+      • 要不要按表情、按什麼（REACTION_ENABLED 時）
+      • 版規判斷（guard_system 有值時，見 guard.py）
+      • 要不要跟著加入話題（chime_system 有值時，見 chime.py）
+      • 要不要自動補一段科普（explain_system 有值時，見 explain.py）
 
-    extra_system 給表情那條線補上下文用（例如「最近已經給過他這些表情」），
-    只在有附加表情判斷時才接上去。
+    這是這個專案的慣例 —— 新的偵測一律搭既有偵測的便車，不另外開一次。
+    三件事各自再打一次模型的話，一則訊息要等三倍的時間，本機模型還是排隊的。
+
+    有圖片時走 vision（guard 那條線要看圖才判得準，例如藥板照片）。
     """
     system = config.EMOTION_DETECTOR_PROMPT
     if config.REACTION_ENABLED:
         system += config.EMOTION_REACTION_ADDENDUM.replace(
             "{emojis}", " ".join(config.REACTION_EMOJIS)
         ) + extra_system
+    if guard_system:
+        system += guard_system
+    if chime_system:
+        system += chime_system
+    if explain_system:
+        system += explain_system
+
+    content: str | list[dict] = text
+    if images:
+        content = [{"type": "text", "text": text}]
+        for uri in images[:2]:
+            content.append({"type": "image_url", "image_url": {"url": uri}})
 
     messages = [
         {"role": "system", "content": system},
-        {"role": "user", "content": text},
+        {"role": "user", "content": content},
     ]
 
     result = await chat_completion(
         messages,
         temperature=0.1,
-        max_tokens=512,
+        max_tokens=_detect_budget(guard_system, chime_system, explain_system),
         base_url=config.GEMMA4_BASE_URL,
         model=config.GEMMA4_MODEL,
         force_json=True,
     )
+    # 帶圖失敗 → 退成純文字（情緒那半仍然要跑完），但標記一下：
+    # 看不到圖的判斷**不可以拿去自動刪**，少掉的正是最關鍵的證據。
+    downgraded = False
+    if not result and images:
+        logger.warning("情緒／版規判斷帶圖失敗，改用純文字重試")
+        downgraded = True
+        result = await chat_completion(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": text}],
+            temperature=0.1,
+            max_tokens=_detect_budget(guard_system, chime_system, explain_system),
+            base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+            force_json=True,
+        )
     if not result:
         return None
 
@@ -192,12 +245,13 @@ async def detect_emotion(text: str, extra_system: str = "") -> Optional[dict]:
             if match:
                 cleaned = match.group(1).strip()
 
-        # 嘗試找到 JSON object
-        json_match = re.search(r"\{[^{}]*\}", cleaned, re.DOTALL)
-        if json_match:
-            return json.loads(json_match.group())
-
-        return json.loads(cleaned)
+        # 找出最外層的 JSON。**不能用 \{[^{}]*\}** —— 那個樣式遇到巢狀物件
+        # （版規那塊是 "post": {...}）只會抓到裡面那一層，外面的情緒欄位全丟掉。
+        json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        data = json.loads(json_match.group() if json_match else cleaned)
+        if isinstance(data, dict) and downgraded:
+            data["_downgraded"] = True
+        return data
     except json.JSONDecodeError:
         logger.warning("無法解析情緒偵測結果: %s", result[:200])
         return None
@@ -507,3 +561,196 @@ async def decide_ticket(context: str) -> Optional[dict]:
         return None
 
     return data if isinstance(data, dict) else None
+
+
+# ── 檢舉：這在講誰 ────────────────────────────────────
+
+async def decide_report_parties(text: str, roster: list[str]) -> Optional[dict]:
+    """從一則檢舉裡判斷「是不是檢舉、在講名單裡的誰、誰被影響」。
+
+    名單是呼叫端先湊好的（片段比對命中的人 + 最近講過話的人）——
+    整個伺服器上千人不可能全部送進來，而且送進去也只是讓模型更難挑。
+    """
+    prompt = (f"## 他說的話\n{text[:800]}\n\n## 名單\n"
+              + "\n".join(roster[:30]))
+
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.MOD_PARTIES_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.1,
+        max_tokens=300,
+        timeout=45.0,
+        base_url=config.GEMMA4_BASE_URL,
+        model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    if not result:
+        return None
+    try:
+        cleaned = result.strip()
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        data = json.loads(m.group() if m else cleaned)
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析檢舉對象判斷：%s", result[:200])
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def judge_case(context: str) -> Optional[dict]:
+    """收齊說法之後，請模型給一個處分判斷。"""
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.MOD_JUDGE_PROMPT},
+            {"role": "user", "content": context[:4000]},
+        ],
+        temperature=0.2,
+        max_tokens=400,
+        timeout=90.0,
+        base_url=config.GEMMA4_BASE_URL,
+        model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    if not result:
+        return None
+    try:
+        m = re.search(r"\{.*\}", result.strip(), re.DOTALL)
+        data = json.loads(m.group() if m else result.strip())
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析處分判斷：%s", result[:200])
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def review_appeal(context: str) -> Optional[dict]:
+    """複審一件申訴。"""
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.MOD_APPEAL_PROMPT},
+            {"role": "user", "content": context[:4000]},
+        ],
+        temperature=0.2, max_tokens=400, timeout=90.0,
+        base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    if not result:
+        return None
+    try:
+        m = re.search(r"\{.*\}", result.strip(), re.DOTALL)
+        data = json.loads(m.group() if m else result.strip())
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析申訴複審：%s", result[:200])
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def decide_witnesses(text: str, roster: list[str]) -> Optional[dict]:
+    """從一段話裡找出「他說誰當時在場」。"""
+    prompt = f"## 他說的話\n{text[:800]}\n\n## 名單\n" + "\n".join(roster[:30])
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.MOD_WITNESS_PROMPT},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.1, max_tokens=250, timeout=45.0,
+        base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    if not result:
+        return None
+    try:
+        m = re.search(r"\{.*\}", result.strip(), re.DOTALL)
+        data = json.loads(m.group() if m else result.strip())
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析證人判斷：%s", result[:200])
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def detect_appeal(text: str) -> bool:
+    """這句話是不是在對處置表示異議。判斷不出來回 False。"""
+    result = await chat_completion(
+        [
+            {"role": "system", "content": config.MOD_APPEAL_DETECT_PROMPT},
+            {"role": "user", "content": text[:600]},
+        ],
+        temperature=0.0, max_tokens=120, timeout=25.0,
+        base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    if not result:
+        return False
+    try:
+        m = re.search(r"\{.*\}", result.strip(), re.DOTALL)
+        data = json.loads(m.group() if m else result.strip())
+    except (json.JSONDecodeError, AttributeError):
+        return False
+    return bool(isinstance(data, dict) and data.get("is_appeal"))
+
+
+# ── 版規守門：這則貼文屬於哪一類 ──────────────────────
+
+async def judge_post(*, rules: str, text: str, images: list[str],
+                     has_spoiler: bool, context: str = "", history: str = "",
+                     memory: str = "", author: str = "",
+                     allowed: str = "") -> Optional[dict]:
+    """看一則貼文（含圖片與前後文）判斷它在版規的哪一邊。
+
+    圖片一定要送進去 —— 實測的案例就是一張藥板照片配一句話，
+    只看文字的話那句「想一次多吞幾排嗎」可以解釋成任何東西。
+    """
+    parts = [f"## 這則貼文\n作者：{author or '某人'}\n內容：\n{text[:1500] or '（只有圖片）'}"]
+    if images:
+        parts.append(f"（附了 {len(images)} 張圖，一起看）")
+    parts.append(f"暴雷標記：{'有' if has_spoiler else '沒有'}")
+    if context:
+        parts.append(f"\n## 前面那幾句對話\n{context[:1500]}")
+    if history:
+        parts.append(f"\n## 他以前在這裡被處理過的紀錄\n{history[:500]}")
+    if memory:
+        parts.append(f"\n## 奈奈記得關於他的事（只拿來理解，不能加重判斷）\n{memory[:500]}")
+    if allowed:
+        parts.append(f"\n## 管理員確認過沒問題的例子（類似的不要擋）\n{allowed[:800]}")
+    prompt = "\n".join(parts)
+
+    content: str | list[dict] = prompt
+    if images:
+        content = [{"type": "text", "text": prompt}]
+        for uri in images[:2]:
+            content.append({"type": "image_url", "image_url": {"url": uri}})
+
+    system = rules + config.RULE_GUARD_CONTRACT
+    result = await chat_completion(
+        [{"role": "system", "content": system},
+         {"role": "user", "content": content}],
+        temperature=0.1, max_tokens=700, timeout=90.0,
+        base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+        force_json=True,
+    )
+    # 帶圖失敗 → 退成純文字再試一次，但**降級的結果不能拿來自動刪**
+    # （看不到圖等於少掉最關鍵的證據），所以標記一下讓呼叫端知道。
+    downgraded = False
+    if not result and images:
+        logger.warning("🛡️ 版規判斷帶圖失敗，改用純文字重試")
+        downgraded = True
+        result = await chat_completion(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": prompt}],
+            temperature=0.1, max_tokens=700, timeout=90.0,
+            base_url=config.GEMMA4_BASE_URL, model=config.GEMMA4_MODEL,
+            force_json=True,
+        )
+    if not result:
+        return None
+    try:
+        m = re.search(r"\{.*\}", result.strip(), re.DOTALL)
+        data = json.loads(m.group() if m else result.strip())
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning("無法解析版規判斷：%s", result[:200])
+        return None
+    if not isinstance(data, dict):
+        return None
+    if downgraded:
+        data["_downgraded"] = True
+    return data

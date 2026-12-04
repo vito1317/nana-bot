@@ -12,3 +12,13 @@ numpy>=1.24
 # 裝完還要跑：playwright install chromium
 # 注意要用「跑 bot 的那個帳號」跑，瀏覽器是裝在該帳號的 ~/.cache/ms-playwright
 playwright>=1.55
+
+# 讀檔案（docreader.py）
+# PDF 抽文字／掃描檔轉圖；Office 與 ODF 文件。
+# 沒裝也不會壞 —— 缺哪一個就只有那個格式會回「還沒裝好套件」。
+pypdf>=5.0
+PyMuPDF>=1.24
+python-docx>=1.1
+openpyxl>=3.1
+python-pptx>=1.0
+striprtf>=0.0.26

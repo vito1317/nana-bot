@@ -190,7 +190,7 @@ def liked(user_id: int) -> list[str]:
                 "SELECT emoji FROM reaction_pref"
                 " WHERE user_id=? AND verdict='like'", (user_id,)).fetchall()
         return [r["emoji"] for r in rows]
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return []
 
 

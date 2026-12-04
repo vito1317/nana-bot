@@ -1,9 +1,12 @@
 """
-奈奈機器人 — Discord 附件讀取（文字檔 + 圖片）
+奈奈機器人 — Discord 附件讀取（文字檔 + 圖片 + 文件）
 
 Gemma 4（:10003 的 llama-server 有掛 mmproj）原生支援 OpenAI 格式的
 base64 image_url，所以圖片直接轉 data URI 塞進 content blocks 送出去。
 文字檔則解碼後包成標記區塊，接在使用者訊息後面。
+
+PDF／Word／Excel／PPT／RTF／ODF／EPUB／Notebook／zip 交給 docreader 解析 ——
+這支只負責下載、各種上限與略過原因，「檔案裡寫了什麼」是那邊的事。
 
 只有在奈奈本來就被搭話時（@提及／回覆／私訊／關鍵字／固定頻道）才會讀附件，
 不會主動去翻頻道裡所有人貼的檔案。
@@ -19,6 +22,7 @@ from dataclasses import dataclass, field
 import discord
 
 import config
+import docreader
 
 logger = logging.getLogger("nana.attach")
 
@@ -26,8 +30,6 @@ logger = logging.getLogger("nana.attach")
 # llama.cpp 的 mtmd 用 stb_image 解碼，支援 jpg/png/bmp/gif/pnm，
 # 不支援 webp。webp 仍會嘗試送出，失敗時由 main.py 的降級路徑接住。
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
-
-PDF_EXTS = {".pdf"}
 
 TEXT_EXTS = {
     # 純文字 / 文件
@@ -119,65 +121,11 @@ def _decode(raw: bytes) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def _is_pdf(att: discord.Attachment) -> bool:
+def _is_doc(att: discord.Attachment) -> bool:
+    """PDF／Word／Excel／PPT／ODF／EPUB／Notebook／zip —— 要解析才讀得出來的。"""
     if (att.content_type or "").startswith("application/pdf"):
         return True
-    return _ext(att.filename) in PDF_EXTS
-
-
-def _read_pdf(raw: bytes, name: str) -> tuple[str, list[str], str]:
-    """解析 PDF。回傳 (文字, 圖片 data URI 清單, 失敗原因)。
-
-    先抽文字；抽不到（掃描檔／純圖排版）就把前幾頁轉成圖片，交給 Gemma 的
-    vision 去看。兩條路都走不通才回報失敗。
-    """
-    import io
-
-    text_parts: list[str] = []
-    n_pages = 0
-    try:
-        from pypdf import PdfReader
-        reader = PdfReader(io.BytesIO(raw))
-        if reader.is_encrypted:
-            try:
-                reader.decrypt("")   # 有些 PDF 只是空密碼加密
-            except Exception:  # noqa: BLE001
-                return "", [], "PDF 有密碼保護"
-        n_pages = len(reader.pages)
-        for i, page in enumerate(reader.pages[:config.MAX_PDF_PAGES]):
-            try:
-                t = (page.extract_text() or "").strip()
-            except Exception:  # noqa: BLE001
-                continue
-            if t:
-                text_parts.append(f"--- 第 {i + 1} 頁 ---\n{t}")
-    except Exception as e:  # noqa: BLE001
-        logger.warning("pypdf 解析 %s 失敗：%s", name, e)
-
-    text = "\n\n".join(text_parts)
-    if len(text) >= config.PDF_MIN_TEXT_CHARS:
-        if n_pages > config.MAX_PDF_PAGES:
-            text += f"\n\n（這份 PDF 共 {n_pages} 頁，只讀了前 {config.MAX_PDF_PAGES} 頁）"
-        return text, [], ""
-
-    # 抽不到足夠文字 → 多半是掃描檔或純圖排版，改用 vision 看前幾頁
-    try:
-        import fitz  # PyMuPDF
-        doc = fitz.open(stream=raw, filetype="pdf")
-        uris: list[str] = []
-        for page in doc[:config.MAX_PDF_RENDER_PAGES]:
-            pix = page.get_pixmap(dpi=config.PDF_RENDER_DPI)
-            uris.append("data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode())
-        total = doc.page_count
-        doc.close()
-        if uris:
-            note = f"（{name} 看起來是掃描檔或圖片排版，抽不到文字，改用看圖的方式讀前 {len(uris)} 頁"
-            note += f"，全文共 {total} 頁）" if total > len(uris) else "）"
-            return note, uris, ""
-    except Exception as e:  # noqa: BLE001
-        logger.warning("PyMuPDF 轉圖 %s 失敗：%s", name, e)
-
-    return "", [], "PDF 讀不出內容（可能是掃描檔或損毀）"
+    return docreader.is_document(att.filename)
 
 
 async def collect(message: discord.Message) -> Bundle:
@@ -212,27 +160,39 @@ async def collect(message: discord.Message) -> Bundle:
             bundle.images.append((name, uri))
             continue
 
-        if _is_pdf(att):
-            if att.size > config.MAX_PDF_MB * 1024 * 1024:
-                bundle.skipped.append((name, f"PDF 超過 {config.MAX_PDF_MB:g} MB"))
+        # 舊版 Office（.doc/.xls/.ppt）：認得出來，但要講清楚怎麼辦，
+        # 不要只回一句「不支援」讓人以為是壞了
+        if docreader.is_legacy(name):
+            bundle.skipped.append((name, docreader.legacy_hint(name)))
+            continue
+
+        if _is_doc(att):
+            limit_mb = config.MAX_PDF_MB if _ext(name) == ".pdf" else config.MAX_DOC_MB
+            if att.size > limit_mb * 1024 * 1024:
+                bundle.skipped.append((name, f"檔案超過 {limit_mb:g} MB"))
+                continue
+            if len(bundle.texts) >= config.MAX_TEXT_FILES_PER_MESSAGE:
+                bundle.skipped.append((name, f"一次最多讀 {config.MAX_TEXT_FILES_PER_MESSAGE} 個檔案"))
                 continue
             try:
                 raw = await att.read()
             except Exception as e:  # noqa: BLE001
-                logger.warning("下載 PDF 失敗 %s: %s", name, e)
+                logger.warning("下載檔案失敗 %s: %s", name, e)
                 bundle.skipped.append((name, "下載失敗"))
                 continue
             # 解析是 CPU 密集的，丟到 thread 免得卡住 event loop
-            text, page_images, err = await asyncio.to_thread(_read_pdf, raw, name)
-            if err:
-                bundle.skipped.append((name, err))
+            doc = await asyncio.to_thread(docreader.read, name, raw)
+            if doc.error:
+                bundle.skipped.append((name, doc.error))
                 continue
-            if text:
+            if doc.text:
+                text = doc.text
                 if len(text) > chars_left:
                     text = text[:chars_left] + f"\n…（內容過長，只讀了前 {chars_left} 字）"
                 chars_left -= len(text)
                 bundle.texts.append((name, text))
-            for idx, uri in enumerate(page_images, 1):
+            # 掃描檔的 PDF 會回「轉成圖的那幾頁」，交給 vision 看
+            for idx, uri in enumerate(doc.images, 1):
                 if len(bundle.images) >= config.MAX_IMAGES_PER_MESSAGE:
                     break
                 bundle.images.append((f"{name} 第{idx}頁", uri))

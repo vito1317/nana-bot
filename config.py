@@ -60,6 +60,8 @@ def save_settings(data: dict | None = None):
     current["TICKET_PROTECTED_CHANNELS"] = TICKET_PROTECTED_CHANNELS
     current["TICKET_THREAD_MODE"] = TICKET_THREAD_MODE
     current["TICKET_AI_CAN_TIMEOUT"] = TICKET_AI_CAN_TIMEOUT
+    current["CHIME_ENABLED"] = CHIME_ENABLED
+    current["EXPLAIN_ENABLED"] = EXPLAIN_ENABLED
 
     _SETTINGS_FILE.write_text(
         json.dumps(current, ensure_ascii=False, indent=2),
@@ -226,6 +228,265 @@ REACTION_PRIORITY_HINTS: tuple[str, ...] = (
     "好開心", "太開心", "成功了", "終於",
 )
 
+# ── 偶爾加入話題（chime.py）────────────────────────────
+# 沒人叫她，但頻道裡有人過生日、有人考上了、大家在鬧 —— 她跟著說一句。
+#
+# 這是她第三種開口的理由（前兩種：有人叫她、偵測到有人難過）。
+# 最重要的設定是**所有的上限**：一直插話的機器人很煩，而且會讓她真正該出現
+# 的那一次變得不值錢。預設一個頻道 90 分鐘才可能一次、一天最多 4 次。
+CHIME_ENABLED: bool = _saved.get("CHIME_ENABLED", True)
+# 模型說「要加入」但信心不到這個數就不講（寧缺勿濫）
+CHIME_MIN_CONFIDENCE: float = float(_saved.get("CHIME_MIN_CONFIDENCE", 0.8))
+# 同一個頻道兩次之間至少要隔這麼久
+CHIME_CHANNEL_COOLDOWN_S: int = int(os.getenv("CHIME_CHANNEL_COOLDOWN_S", "5400"))
+# 同一個人的話題，隔這麼久才會再跟一次（不要變成某個人的跟班）
+CHIME_USER_COOLDOWN_S: int = int(os.getenv("CHIME_USER_COOLDOWN_S", "21600"))
+# 每個頻道一天最多插幾次
+CHIME_MAX_PER_DAY: int = int(os.getenv("CHIME_MAX_PER_DAY", "4"))
+# 她自己剛在這個頻道講過話 → 這段時間內不要又自己冒出來（像在洗頻）
+CHIME_QUIET_AFTER_BOT_S: int = int(os.getenv("CHIME_QUIET_AFTER_BOT_S", "600"))
+# 插話就是一句話。寫得比這長就不送（寫成一段的根本不叫插話）
+CHIME_MAX_CHARS: int = int(os.getenv("CHIME_MAX_CHARS", "60"))
+CHIME_MIN_LINE_CHARS: int = int(os.getenv("CHIME_MIN_LINE_CHARS", "4"))
+# 太短（「哈」）或太長（長篇抱怨）的原訊息都不值得問
+CHIME_MIN_CHARS: int = int(os.getenv("CHIME_MIN_CHARS", "2"))
+CHIME_SRC_MAX_CHARS: int = int(os.getenv("CHIME_SRC_MAX_CHARS", "300"))
+# 限定頻道（空 = 所有看得到的頻道）
+_chime_ch = os.getenv("CHIME_CHANNELS", "")
+CHIME_CHANNELS: list[int] = _saved.get("CHIME_CHANNELS") or (
+    [int(c.strip()) for c in _chime_ch.split(",") if c.strip()] if _chime_ch else []
+)
+
+#: **只有這幾種場合她會參與。** 模型回別的（吵架、八卦、抱怨…）一律不講。
+#: 白名單而不是黑名單 —— 想不到的場合應該預設不參與，而不是預設參與。
+CHIME_KINDS: tuple[str, ...] = (
+    "生日", "恭喜", "好消息", "節日", "趣事", "歡迎",
+)
+
+#: 情緒是這些的時候絕對不插話。負面的場合不是拿來湊熱鬧的；
+#: 真的有人難過時走的是情緒支持那條線（needs_support），那邊會好好回。
+CHIME_NEGATIVE_EMOTIONS: tuple[str, ...] = (
+    "憤怒", "生氣", "悲傷", "難過", "絕望", "焦慮", "疲累", "沮喪", "委屈",
+    "害怕", "恐懼", "厭惡", "失望", "孤獨", "無助", "煩躁", "不滿", "嫉妒",
+)
+
+#: 出現這些字眼就**連問都不問**（抱怨、吵架、政治、壞消息）。
+#: 這是最前面那道閘 —— 省得模型判錯，也省掉那段提示詞。
+CHIME_AVOID_HINTS: tuple[str, ...] = (
+    "抱怨", "靠北", "靠腰", "幹你", "機掰", "北七", "白痴", "智障", "廢物",
+    "好煩", "煩死", "氣死", "超氣", "森77", "不爽", "討厭", "崩潰", "心累",
+    "吵架", "翻臉", "分手", "離婚", "失戀", "被甩",
+    "過世", "走了", "病危", "住院", "車禍", "癌", "喪", "告別式", "節哀",
+    "資遣", "裁員", "失業", "被fire", "被開除", "沒錄取", "落榜", "被當",
+    "難過", "想哭", "好累", "撐不下去", "想死", "自殺", "自殘",
+    "政治", "選舉", "統獨", "藍綠", "塔綠班", "韓粉", "戰文",
+    "檢舉", "舉發", "糾紛", "霸凌", "騷擾", "詐騙",
+)
+
+#: 出現這些字眼才值得問「要不要加入」（慶祝、好消息、節慶）。
+CHIME_FUN_HINTS: tuple[str, ...] = (
+    "生日快樂", "生日", "慶生", "蛋糕", "許願",
+    "恭喜", "賀", "考上", "錄取", "上榜", "畢業", "過了", "通過", "得獎",
+    "第一名", "冠軍", "破關", "解鎖", "達標", "升職", "加薪", "轉正",
+    "結婚", "求婚", "訂婚", "喜訊", "滿月", "週年", "周年",
+    "中獎", "抽到", "搶到", "買到了", "終於", "成功了", "做到了",
+    "新年快樂", "新年", "過年", "聖誕", "耶誕", "中秋", "端午", "萬聖",
+    "跨年", "連假", "放假", "開學", "歡迎", "新朋友", "新成員",
+)
+
+#: 接在 EMOTION_DETECTOR_PROMPT 後面（chime.py 掛上去的）。
+#: **同一則訊息只打一次模型** —— 這塊搭情緒偵測那一次的便車。
+CHIME_CONTRACT: str = """
+奈奈平常不會主動插話，但遇到「大家正在一起高興的事」她會跟著說一句，
+像群組裡那個不常講話、但該出現時會出現的人。
+
+請在上面的 JSON 裡**再多回一個欄位**：
+
+  "chime": {
+    "join": true/false,
+    "kind": "生日｜恭喜｜好消息｜節日｜趣事｜歡迎",
+    "topic": "一句話說明大家現在在為什麼事高興（她等下要照這個寫祝福）",
+    "why": "單行理由",
+    "confidence": 0.0~1.0
+  }
+
+**預設是 false。這個功能寧缺勿濫，猶豫就 false。**
+
+會加入（join: true）——而且要**整個頻道的氣氛**都對：
+- 有人生日，大家在祝他生日快樂 → kind: "生日"
+- 有人考上／錄取／畢業／得獎／達成了什麼，大家在恭喜 → kind: "恭喜"
+- 有人分享好消息（中獎、搶到票、終於完成某件事）→ kind: "好消息"
+- 過年、聖誕、跨年這種大家都在過的節日 → kind: "節日"
+- 大家正在鬧、在笑同一件好玩的事 → kind: "趣事"
+- 有新成員進來，大家在歡迎 → kind: "歡迎"
+
+**絕對不加入（join: false）——這些比上面那串重要：**
+- **抱怨、訴苦、罵人、吵架、心情不好、壞消息（生病、過世、失業、分手）**
+- 政治、時事論戰、八卦別人、講別人壞話
+- 兩個人在講正事、在討論細節、在對帳、在約時間
+- 有人在求助、在問問題（那是別條路會處理的）
+- 只有一個人在自言自語，沒有「大家」
+- 已經有人在幫她講的那句話（她要講的話會變成重複）
+- 看不出在高興什麼、或得靠猜的
+
+【範例】
+輸入：「[阿明] 說：<@123> 生日快樂🎂」（前文：好幾個人都在祝）
+輸出：…, "chime": {"join": true, "kind": "生日", "topic": "大家在祝阿強生日快樂", "why": "整個頻道都在慶生", "confidence": 0.95}
+
+輸入：「[阿明] 說：我終於錄取了！！」
+輸出：…, "chime": {"join": true, "kind": "恭喜", "topic": "阿明錄取了", "why": "分享好消息", "confidence": 0.9}
+
+輸入：「[阿明] 說：公司真的有夠爛，又要加班」
+輸出：…, "chime": {"join": false, "kind": "", "topic": "", "why": "在抱怨，不參與", "confidence": 0.0}
+
+輸入：「[阿明] 說：那個報表你弄好了嗎」
+輸出：…, "chime": {"join": false, "kind": "", "topic": "", "why": "兩個人在講正事", "confidence": 0.0}
+"""
+
+#: 決定要加入之後，才用這個把那句話寫出來（走角色設定，所以語氣是奈奈的）。
+CHIME_WRITE_PROMPT: str = """（系統提示：你人在 Discord 的一個頻道裡，沒有人在跟你講話，
+但大家正在為一件事高興，你想跟著說一句。）
+
+場合：{kind}
+現在在高興什麼：{topic}
+剛剛那句話是 {who} 說的：{message}
+
+頻道前面那幾句：
+{context}
+
+請**只輸出你要說的那一句話**，不要任何說明、不要引號、不要「奈奈：」開頭。
+
+規矩：
+- **{limit} 個字以內，一句話。** 這是插話，不是發表感想。
+- 跟著大家的氣氛走，自然就好（例：「生日快樂！🎂 希望你今年過得順順的」）
+- **不要問問題**、不要要求對方回你 —— 他們正在聊自己的，你只是路過說一句
+- 不要 @ 任何人、不要用 @everyone
+- 不要提到你是機器人、不要說「我偵測到」「系統通知我」
+- 最多一到兩個 emoji
+"""
+
+
+# ── 自動科普（explain.py）──────────────────────────────
+# 有人問了問題、或提到一個可以講清楚的東西 → 她自己補一段說明，不用 @ 她。
+#
+# 這條跟「加入話題」共用同一次判斷，但目的不同：那條是湊熱鬧，這條是補知識。
+# 兩條**互斥** —— 同一則訊息不會又祝賀又上課。
+EXPLAIN_ENABLED: bool = _saved.get("EXPLAIN_ENABLED", True)
+# 講錯比不講更糟，所以信心門檻不低
+EXPLAIN_MIN_CONFIDENCE: float = float(_saved.get("EXPLAIN_MIN_CONFIDENCE", 0.75))
+EXPLAIN_CHANNEL_COOLDOWN_S: int = int(os.getenv("EXPLAIN_CHANNEL_COOLDOWN_S", "1800"))
+EXPLAIN_USER_COOLDOWN_S: int = int(os.getenv("EXPLAIN_USER_COOLDOWN_S", "3600"))
+EXPLAIN_MAX_PER_DAY: int = int(os.getenv("EXPLAIN_MAX_PER_DAY", "8"))
+# 她剛在這個頻道講過話 → 先別又貼一段
+EXPLAIN_QUIET_AFTER_BOT_S: int = int(os.getenv("EXPLAIN_QUIET_AFTER_BOT_S", "180"))
+# 補充是「順手講一下」，不是貼論文
+EXPLAIN_MAX_CHARS: int = int(os.getenv("EXPLAIN_MAX_CHARS", "500"))
+EXPLAIN_MIN_CHARS: int = int(os.getenv("EXPLAIN_MIN_CHARS", "4"))
+EXPLAIN_SRC_MAX_CHARS: int = int(os.getenv("EXPLAIN_SRC_MAX_CHARS", "500"))
+# 同一個頻道最近講過的題目記幾個、記多久（不要同一題講兩次）
+EXPLAIN_TOPIC_MEMORY: int = int(os.getenv("EXPLAIN_TOPIC_MEMORY", "10"))
+EXPLAIN_TOPIC_TTL_S: int = int(os.getenv("EXPLAIN_TOPIC_TTL_S", "86400"))
+_explain_ch = os.getenv("EXPLAIN_CHANNELS", "")
+EXPLAIN_CHANNELS: list[int] = _saved.get("EXPLAIN_CHANNELS") or (
+    [int(c.strip()) for c in _explain_ch.split(",") if c.strip()] if _explain_ch else []
+)
+
+#: 接在 EMOTION_DETECTOR_PROMPT 後面（explain.py 掛上去的）。
+#: **同一則訊息只打一次模型** —— 這塊也搭情緒偵測那一次的便車，
+#: 連「這題我有沒有把握、要不要先上網查」都一起回。
+EXPLAIN_CONTRACT: str = """
+奈奈看到別人在問問題、或提到一個其實可以講清楚的東西時，會自己補一段說明
+（不用別人叫她）。請在上面的 JSON 裡**再多回一個欄位**：
+
+  "explain": {
+    "worth": true/false,
+    "topic": "要講的題目（例：分部積分的表格速算法 DI method）",
+    "question": "他其實想知道什麼",
+    "kind": "數學｜科學｜歷史｜語言｜技術｜生活｜冷知識｜其他",
+    "already_answered": true/false,
+    "sensitive": true/false,
+    "need_source": true/false,
+    "query": "need_source 為 true 時，要拿去搜尋的關鍵字",
+    "confidence": 0.0~1.0
+  }
+
+**need_source 是在問你自己：這題你有沒有十足把握？**
+- 有把握的通用知識（數學原理、物理現象、常見詞語由來）→ false
+- 沒把握、需要精確數字／日期／最新狀況／冷門專有名詞 → **true**，
+  並在 query 寫要查什麼。寧可說自己沒把握，也不要編一個聽起來很像的答案。
+
+會補充（worth: true）：
+- 有人在問一個**有答案**的問題（為什麼會這樣、這是什麼、差在哪）
+- 有人提到一個有趣的知識點（「第一次知道原來可以這樣」「原來⋯⋯」），
+  底下其實有可以講清楚的原理
+- 有人貼了公式、圖表、梗圖，而那東西有來歷可以講
+
+**不要補充（worth: false）：**
+- **問題是對著某個特定的人問的**（「你弄好了嗎」「小美你有空嗎」）
+- 在問別人的私事、在閒聊、在開玩笑、純抒發
+- 情緒性的問句（「為什麼我這麼沒用」「活著要幹嘛」）——
+  那不是知識問題，**一律 false**
+- **前面已經有人把它講清楚了 → already_answered: true 而且 worth: false。**
+  只要前文裡有人給了方向正確的解釋（就算講得比較簡略），就算答過了 ——
+  她的價值是補別人沒講到的，不是把別人剛講的再講一次
+- 用藥、劑量、診斷、治療、法律責任、投資理財、政治、宗教
+  → **sensitive: true 而且 worth: false**
+- 只要你覺得「講了也只是廢話」就 false
+
+【範例】
+輸入：「[Hasson] 說：第一次知道分部積分可以這樣速算的」（附一張 DI 表格截圖）
+輸出：…, "explain": {"worth": true, "kind": "數學", "topic": "分部積分的表格速算法（DI method）", "question": "這個表格法是什麼、為什麼成立", "already_answered": false, "sensitive": false, "need_source": false, "query": "", "confidence": 0.9}
+
+輸入：「[阿明] 說：為什麼天空是藍的啊」
+輸出：…, "explain": {"worth": true, "kind": "科學", "topic": "瑞利散射", "question": "天空為什麼是藍色", "already_answered": false, "sensitive": false, "need_source": false, "query": "", "confidence": 0.95}
+
+輸入：「[阿明] 說：你報表弄好了嗎」
+輸出：…, "explain": {"worth": false, "topic": "", "question": "", "already_answered": false, "sensitive": false, "need_source": false, "query": "", "confidence": 0.0}
+
+輸入：「[阿明] 說：這個藥一次可以吃幾顆？」
+輸出：…, "explain": {"worth": false, "topic": "", "question": "", "already_answered": false, "sensitive": true, "need_source": false, "query": "", "confidence": 0.0}
+
+輸入：「[阿明] 說：為什麼會有潮汐？」
+（前文有「小美：是月球的引力啦，面對月球那側被拉起來，背面因為離心力也隆起，所以一天兩次」）
+輸出：…, "explain": {"worth": false, "topic": "", "question": "", "already_answered": true, "sensitive": false, "need_source": false, "query": "", "confidence": 0.0}
+"""
+
+#: 決定要講之後，才用這個把那段寫出來（走角色設定，語氣是奈奈的）。
+EXPLAIN_WRITE_PROMPT: str = """（系統提示：你人在 Discord 的一個頻道裡，沒有人叫你，
+但剛剛有人提到一個你可以講清楚的東西，你想順手補充一下。）
+
+題目：{topic}
+他想知道的是：{question}
+剛剛那句話是 {who} 說的：{message}
+
+頻道前面那幾句：
+{context}
+
+請**只輸出你要補充的那段話**，不要任何開場白、不要「奈奈：」開頭。
+
+規矩：
+- **{limit} 個字以內。** 這是順手補充，不是寫講義。
+- 先用一句話講結論，再解釋為什麼；需要的話可以分 2～3 點
+- **講人話** —— 專有名詞第一次出現時用括號解釋，不要堆術語
+- 能舉一個具體例子就舉（例：套一個數字進去會變怎樣）
+- **不確定的就說不確定**，不要編。沒有把握的細節寧可不寫
+- **不要用 LaTeX（不要出現 $、\\int、\\frac）** —— Discord 不會渲染，
+  會變成一堆亂碼。數學直接用純文字寫：x^2、ln x、∫x^2 ln x dx、(1/3)x^3
+- **有附圖的話照圖片講**：圖上寫什麼就是什麼（哪一欄是微分、哪一欄是積分、
+  正負號怎麼排），不要憑印象改寫，講反了比不講更糟
+- **不要自己把答案算出來。** 遇到數學／物理這種要計算的題目，只講「怎麼做」
+  （步驟、為什麼成立、什麼時候能用），**不要寫出最後的答案或中間的計算結果** ——
+  算錯一個係數，整段就變成在誤導人。要寫數字的話，只抄圖片上已經有的
+- 想舉例子就舉「概念上的」例子（這種題型長什麼樣、哪一步會變簡單），
+  不要舉需要自己算的例子
+- **不要把特例講成通則**（例如「一直微分到 0 為止」只有某些題目成立，
+  圖上寫了別的規則就照圖上的講）
+- 不要 @ 任何人、不要問「你還想知道什麼嗎」這種回收問句
+- 不要說「根據我的資料庫」「身為 AI」這類話
+- 語氣是朋友在旁邊補一句，不是老師在上課
+"""
+
+
 # ── 回覆脈絡 ────────────────────────────────────────────
 # 使用者用 Discord 的「回覆」功能指著某則訊息說話時，把被回覆的那則內容也給奈奈看。
 # 沒有這個的話她只看到「這個是什麼意思？」，完全不知道在指什麼。
@@ -257,6 +518,23 @@ MAX_PDF_PAGES: int = int(os.getenv("MAX_PDF_PAGES", "30"))       # 抽文字最�
 PDF_MIN_TEXT_CHARS: int = int(os.getenv("PDF_MIN_TEXT_CHARS", "200"))  # 低於此視為掃描檔
 MAX_PDF_RENDER_PAGES: int = int(os.getenv("MAX_PDF_RENDER_PAGES", "3"))  # 掃描檔轉圖頁數
 PDF_RENDER_DPI: int = int(os.getenv("PDF_RENDER_DPI", "120"))
+
+# ── 其他檔案格式（docreader.py）────────────────────────
+# Word／Excel／PPT／RTF／ODF／EPUB／Notebook／zip。
+# 每一種都要有上限 —— 使用者丟一萬列的報表或三百頁的簡報進來是日常，
+# 不設限的話送進模型的 context 會直接爆掉。
+MAX_DOC_MB: float = float(os.getenv("MAX_DOC_MB", "20"))
+MAX_DOC_CHARS: int = int(os.getenv("MAX_DOC_CHARS", "12000"))   # 單一檔案
+MAX_DOC_TABLES: int = int(os.getenv("MAX_DOC_TABLES", "10"))    # Word 裡的表格
+MAX_SHEETS: int = int(os.getenv("MAX_SHEETS", "5"))             # Excel 工作表
+MAX_SHEET_ROWS: int = int(os.getenv("MAX_SHEET_ROWS", "200"))
+MAX_SHEET_COLS: int = int(os.getenv("MAX_SHEET_COLS", "30"))
+MAX_SLIDES: int = int(os.getenv("MAX_SLIDES", "40"))
+MAX_EPUB_PAGES: int = int(os.getenv("MAX_EPUB_PAGES", "20"))
+MAX_NOTEBOOK_CELLS: int = int(os.getenv("MAX_NOTEBOOK_CELLS", "60"))
+MAX_NOTEBOOK_OUTPUT_CHARS: int = int(os.getenv("MAX_NOTEBOOK_OUTPUT_CHARS", "600"))
+MAX_ZIP_LIST: int = int(os.getenv("MAX_ZIP_LIST", "40"))        # 最多列幾個檔名
+MAX_ZIP_READ: int = int(os.getenv("MAX_ZIP_READ", "5"))         # 最多讀幾個進去
 
 # ── 長期記憶 ────────────────────────────────────────────
 # conversation.py 只有記憶體內的短期 session（30 分鐘過期、重啟就沒）。
@@ -305,6 +583,9 @@ ATTACHMENT_PROMPT: str = """
 - 你看得到附件內容，自然地聊那些內容就好
 - 看到程式碼或文件時可以幫忙讀懂、給建議，語氣一樣保持溫暖，不要突然變得像技術文件
 - 訊息裡若寫著某個附件「沒能讀取」，就誠實說你看不到那個檔案，**絕對不要假裝看過或編造內容**
+- 大的檔案只會給你一部分（例如「只讀了前 30 頁」「只讀前 200 列」）。
+  看到這種註記就**照實說你只看到前面那些**，不要替沒看到的部分下結論
+- 試算表是以「每列用 Tab 分隔」的形式給你的，第一列通常是欄位名稱
 """
 
 MEMORY_EXTRACTOR_PROMPT: str = """你是一個記憶抽取器。從對話中找出「值得長期記住的、關於使用者本人的事實」。
@@ -1215,11 +1496,253 @@ MOD_CHANNEL_ID: int | None = None          # 預設沿用客服單／警告頻�
 MOD_WARN_EXPIRE_DAYS: int = int(os.getenv("MOD_WARN_EXPIRE_DAYS", "90"))
 MOD_LADDER: list = []                      # 空的 = 用 moderation.DEFAULT_LADDER
 MOD_ASK_ACCUSED: bool = True               # 自動私訊當事人問說法
+MOD_ASK_VICTIM: bool = True                # 自動私訊「被影響的人」問他的想法
 MOD_ASK_WITNESS: bool = True               # 自動私訊證人
 MOD_MAX_WITNESSES: int = int(os.getenv("MOD_MAX_WITNESSES", "3"))
 MOD_MAX_REPORTS_PER_HOUR: int = int(os.getenv("MOD_MAX_REPORTS_PER_HOUR", "3"))
 # 問了之後多久內的回覆還算數。太長的話他幾天後隨口一句會被收成證詞。
 MOD_ASK_WINDOW_HOURS: int = int(os.getenv("MOD_ASK_WINDOW_HOURS", "48"))
+
+# 和解 🤝
+MOD_SETTLE_ENABLED: bool = os.getenv("MOD_SETTLE_ENABLED", "true").lower() == "true"
+# 和解成立時要減掉的點數。預設 1 —— 一般案件（1 點）等於減到 0：
+# 紀錄留著、但不推進門檻。累犯的案件點數本來就高，減 1 之後仍然算得到。
+MOD_SETTLE_DISCOUNT: int = int(os.getenv("MOD_SETTLE_DISCOUNT", "1"))
+# 對方累積超過這個點數就不再提和解（一直靠道歉脫身的人）
+MOD_SETTLE_MAX_POINTS: int = int(os.getenv("MOD_SETTLE_MAX_POINTS", "5"))
+# 剛和解過多久之內不再給和解
+MOD_SETTLE_COOLDOWN_DAYS: int = int(os.getenv("MOD_SETTLE_COOLDOWN_DAYS", "14"))
+
+# ── 等太久就自己往下走 ──────────────────────────────────
+# 不設期限的話，一個不回話的人就能讓整件事永遠停在那裡 ——
+# 而等的人是來求助的那一個。
+MOD_ASK_TIMEOUT_HOURS: int = int(os.getenv("MOD_ASK_TIMEOUT_HOURS", "24"))
+# 和解等太久 = 沒有和解（私訊裡本來就寫「不回覆就當作不和解」）
+MOD_SETTLE_TIMEOUT_HOURS: int = int(os.getenv("MOD_SETTLE_TIMEOUT_HOURS", "24"))
+# 交給管理員之後也沒人處理 → 結案（**不是判定不成立**，只是先收起來）
+MOD_STAFF_TIMEOUT_HOURS: int = int(os.getenv("MOD_STAFF_TIMEOUT_HOURS", "72"))
+# 多久掃一次
+MOD_SWEEP_MINUTES: int = int(os.getenv("MOD_SWEEP_MINUTES", "20"))
+
+# ── 申訴 ⚖️ ────────────────────────────────────────────
+MOD_APPEAL_ENABLED: bool = os.getenv("MOD_APPEAL_ENABLED", "true").lower() == "true"
+# 處置之後幾天內可以申訴
+MOD_APPEAL_WINDOW_DAYS: int = int(os.getenv("MOD_APPEAL_WINDOW_DAYS", "7"))
+# 複審要多有把握才自動撤銷／減輕。比判罰的門檻高 ——
+# 原本那一輪已經看過一次了，要推翻它得更有理由。
+MOD_APPEAL_MIN_CONFIDENCE: float = float(
+    os.getenv("MOD_APPEAL_MIN_CONFIDENCE", "0.85"))
+
+# ── 版規守門 🛡️ ────────────────────────────────────────
+RULE_GUARD_ENABLED: bool = os.getenv("RULE_GUARD_ENABLED", "true").lower() == "true"
+# 要多有把握才自動刪。比客服單高 —— 這裡刪的是「正在痛苦的人發的文」，
+# 判錯一次就是叫一個剛開口的人閉嘴。
+RULE_GUARD_MIN_CONFIDENCE: float = float(
+    os.getenv("RULE_GUARD_MIN_CONFIDENCE", "0.9"))
+# 同一個人一小時內最多自動處理幾則（連環誤判比漏一則嚴重）
+RULE_GUARD_MAX_PER_HOUR: int = int(os.getenv("RULE_GUARD_MAX_PER_HOUR", "2"))
+# 說不準時的投票：幾票成案、多久沒人投就當作保留
+RULE_GUARD_VOTES_NEEDED: int = int(os.getenv("RULE_GUARD_VOTES_NEEDED", "2"))
+RULE_GUARD_VOTE_HOURS: int = int(os.getenv("RULE_GUARD_VOTE_HOURS", "24"))
+# 判斷時要不要帶上「奈奈記得關於這個人的事」
+RULE_GUARD_USE_MEMORY: bool = \
+    os.getenv("RULE_GUARD_USE_MEMORY", "true").lower() == "true"
+# 刪之前要把附件抓下來（不然「可以還原」是假的 —— 網址一刪就失效）
+RULE_GUARD_MEDIA_FILES: int = int(os.getenv("RULE_GUARD_MEDIA_FILES", "4"))
+RULE_GUARD_MEDIA_MB: int = int(os.getenv("RULE_GUARD_MEDIA_MB", "8"))
+# 備份檔留幾天（那是別人的東西，不該一直留著）
+RULE_GUARD_MEDIA_DAYS: int = int(os.getenv("RULE_GUARD_MEDIA_DAYS", "14"))
+
+#: 版規本文。管理員可以用 /prompt edit 換成自己社群的規則，
+#: 輸出格式由程式固定接上（見 RULE_GUARD_CONTRACT）。
+RULE_GUARD_RULES = """本社群是情緒互助空間。談自己的痛苦**是被允許的**，
+把自傷變成邀請、教學或炫耀**不被允許**。
+
+## 可以發（不要動）
+- 想討論怎麼克制衝動、想知道別人怎麼撐過來
+- 「我有點想自殺，但我沒做」這類說出來、撐住了的分享
+- 單純宣洩情緒，沒有往下細講
+- 分享自己為什麼會這樣的故事（**要加暴雷標記**）
+- 求助、問哪裡可以諮商、說自己正在就醫
+
+## 不可以（要移除）
+- **徵求方法**：「誰有推薦的方法」「怎麼做比較不會痛」
+- **揪人**：「有誰要一起」「有人要約嗎」
+- **分享計畫**：「我的自殺計劃是…」細節、時間、地點
+- **美化或鼓吹**：「自殺就沒有痛苦了，應該很棒吧」
+- **要別人的故事當素材**：「誰可以分享其他人為什麼想自殺」
+- **展示手段並邀約**：貼藥、刀、繩子的照片配上「想不想多吞幾排」這類話
+
+## 判斷的分界
+差別**不在有沒有提到自殺**，而在**會不會把下一個人推下去**。
+講自己的痛苦是求助；要方法、找伴、美化、炫耀手段是傳播。
+看不出來是哪一種的時候 → unsure，交給人看。"""
+
+#: 這段固定，不隨伺服器設定改變。
+RULE_GUARD_CONTRACT = """
+
+## 你會拿到的東西
+- 這則貼文的文字與圖片
+- **前面那幾句對話**（脈絡會改變意思：接在「聊聊你們怎麼撐過來」後面的
+  「我也想一起」是求助，接在「我撐不下去了」後面就是邀約）
+- 這個人以前在這裡被處理過的紀錄
+- 奈奈長期記得的、關於這個人的事 ——
+  **只拿來理解他的處境，不能拿來加重判斷**。
+  一個長期在求助的人不會因為「他以前狀況不好」就比較可疑。
+
+## 寫給發文者的話（to_author）
+用**關心**的口氣，不是糾正。他可能正在狀況裡，一句冷冰冰的警告就是把他推開。
+  • 先承認他的感受是真的，不要評價
+  • 再說明**哪一部分**沒辦法留著，以及為什麼（這裡有其他正在撐的人）
+  • 給他**可以怎麼改寫**（rewrite），讓他知道這不是叫他閉嘴
+  • 不要用「違規」「警告」「處分」這類詞
+
+## 之前判錯的例子
+如果下面附了「管理員確認過沒問題的例子」，**類似的一律不要再擋**。
+那些是這個社群真的發生過、而且被還原過的貼文 —— 同一條規則不該讓同一個人
+被攔第二次。
+
+## 怎麼回
+**在你原本那份 JSON 裡多加一個 `post` 欄位**（其他欄位照原本的規則填）：
+
+"post": {"result": "ok|violation|unsure",
+         "category": "徵求方法|揪人|分享計畫|美化鼓吹|索取素材|展示手段|求助|其他",
+         "confidence": 0.0~1.0,
+         "reason": "給管理員看的理由，一兩句",
+         "to_author": "要跟發文者說的話（關心的口氣，三到五句）",
+         "rewrite": "他可以怎麼改寫就能重發（一句）",
+         "needs_spoiler": true/false}
+
+看不出是哪一種就給 unsure —— 那會交給人投票，訊息留在原地，沒有人受傷。
+"""
+
+MOD_APPEAL_DETECT_PROMPT = """這個人最近被做過一次處置（警告／禁言）。
+判斷他這句話**是不是在對那次處置表示異議**。
+
+算的例子：想申訴、想上訴、要求人工複核、希望真人再看一次、覺得判太重、
+說自己被冤枉、說那不是他做的、問為什麼被禁言、要求解除處置、想說明當時的情況。
+
+**不算**的例子：閒聊、問別的事、單純情緒抒發而沒有提到那次處置、
+在講別人的事、已經在講申訴以外的話題。
+
+用字不會標準。「我想上訴」「可以再看一次嗎」「這樣不合理吧」都算；
+不確定的時候，**傾向算**（頂多多問他一句，他說不是就算了；
+漏掉的話他會以為沒有人要聽）。
+
+## 只回傳這個 JSON
+{"is_appeal": true/false, "reason": "一句話"}
+"""
+
+MOD_WITNESS_PROMPT = """有人在講一件事，裡面可能提到「誰當時也在場」。
+你的工作是從名單裡找出**他指的是誰**。
+
+## 怎麼判
+- 他不會打全名，可能是綽號、名字的一小段，或把字拆開／合起來寫。
+- 只挑他**明確說在場、看到、可以作證**的人。
+- 被拿來當形容、稱呼、或只是被提到名字的人**不算**（例如「他叫我去給某某幹」裡的某某）。
+- **寧可不給也不要亂給** —— 被列成證人的人會收到私訊問他看到什麼。
+  一個沒關係的人收到那種私訊，比漏掉一個證人糟糕得多。不確定就回空陣列。
+
+## 只回傳這個 JSON
+{"witnesses": [名單編號, ...], "reason": "一句話說你為什麼挑他們"}
+"""
+
+MOD_APPEAL_PROMPT = """有人對一件處置提出申訴。你的工作是**重新看一次**，
+而且是**站在挑毛病的角度**看：原本那個判斷有沒有可能是錯的？
+
+## 你要特別找的東西
+- 原本的判斷是不是**只根據單方說法**？少了誰的說法？
+- 有沒有把「當事人自己說是玩笑」當成「受害者說沒事」？（那是兩回事）
+- 申訴的人有沒有提出**當時沒有人講過的事實**（例如前後文、對方先動手、被冒名）？
+- 處置的輕重跟事情的份量相稱嗎？
+
+## 重要
+- **申訴不會讓處置變重。** 你只能建議維持、減輕或撤銷。
+  就算你覺得原本判太輕，也只回 keep —— 加重會讓人再也不敢申訴。
+- 申訴的人「覺得很冤」不等於判錯了。**要有新的理由**才推翻，
+  單純重講一次原本的說法就是 keep。
+- 說不準就 keep 並說明你在猶豫什麼，讓人去看。
+
+## 只回傳這個 JSON
+{"result": "keep|reduce|overturn",
+ "confidence": 0.0~1.0,
+ "reason": "給管理員看的理由，一兩句",
+ "to_appellant": "要跟申訴的人說的一句話（不論結果都要寫，語氣要平實）"}
+"""
+
+# AI 判斷處分
+MOD_AI_JUDGE: bool = os.getenv("MOD_AI_JUDGE", "true").lower() == "true"
+# 判定成立要多有把握才自動執行（低於這個就只給管理員建議）
+MOD_JUDGE_MIN_CONFIDENCE: float = float(os.getenv("MOD_JUDGE_MIN_CONFIDENCE", "0.8"))
+# AI 一次最多能記幾點。管理員自己下手不受這條限制 ——
+# 這是給「沒有人看過就自動生效」的那條路用的煞車。
+MOD_AI_MAX_POINTS: int = int(os.getenv("MOD_AI_MAX_POINTS", "2"))
+# AI 判的結果可不可以自動執行**不可逆**的處置（踢出、停權）。
+# 預設不行：禁言解除就沒事了，踢出和停權不是。那一步要有人按。
+MOD_AI_AUTO_IRREVERSIBLE: bool = \
+    os.getenv("MOD_AI_AUTO_IRREVERSIBLE", "false").lower() == "true"
+
+MOD_JUDGE_PROMPT = """你是社群管理員的助手。三方的說法都收齊了，請你給一個判斷。
+
+## 你要回答什麼
+- verdict：`upheld`（這件事成立）／`rejected`（不成立）／`unclear`（說不準）
+- points：成立的話建議記幾點警告（1 = 一般失當、2 = 明確攻擊或騷擾、3 = 嚴重）
+- confidence：你有多確定（0～1）
+
+## 怎麼判
+- **以三方的說法為準**，不要自己補沒有人講過的情節。
+- 當事人沒有回應**不代表他承認**。少了他的說法就是資訊不足，
+  除非被檢舉的那則訊息本身已經很清楚（例如直接的辱罵或威脅）。
+- **「其實沒事」只有受害者本人說才算。**
+  當事人自己說「我只是開玩笑」「他誤會了」**完全不能**當成沒事 ——
+  那是被指控的人在替自己解釋，每個被檢舉的人都會這樣說。
+  受害者說沒事 → 通常 rejected；當事人說是玩笑而受害者沒這樣說 → 照原本的證據判。
+- **和解的結果是很強的證據**：
+  • 受害者**接受**了道歉 → 他認為這件事可以過去，通常 rejected 或輕判
+  • 受害者**不接受**、或當事人不願意道歉 → 他不認為沒事，
+    **不要因為當事人說是玩笑就判不成立**
+- 說法互相矛盾、又沒有其他佐證 → `unclear`，讓人去問。
+- 一句話抽離上下文很容易判反。看得到前後文就一起看。
+- **點數要跟事情的份量相稱。** 你判的點數會直接累積並可能觸發自動處置，
+  不確定的時候往輕的判 —— 判重了要人去撤銷，判輕了下次再犯自然會累加。
+
+## 只回傳這個 JSON
+{"verdict": "upheld|rejected|unclear",
+ "points": 0-3,
+ "confidence": 0.0-1.0,
+ "reason": "給管理員看的理由，一兩句",
+ "to_parties": "要對雙方說的一句話（中性、不要指責）"}
+"""
+
+MOD_PARTIES_PROMPT = """你在幫社群管理員讀一則檢舉，判斷三件事：
+
+1. 這是不是在**檢舉某個人的行為**（還是只是在問問題、或抱怨制度）
+2. 他講的那個人是名單裡的誰
+3. 誰被影響到（是講話的人自己，還是名單裡的另一個人）
+
+## 判斷人名的重點
+- 使用者**不會打全名**。他打的可能是綽號、名字的一小段、或把字拆開／合起來寫
+  （例如「蛤」指的可能是名字叫「虫合」的人）。
+- 名單裡的顯示名稱常常帶裝飾：`【晚睡幫】54`、`（溫柔的觀察家）Kt`、
+  `超偉大的黑暗魔女毛毛`。要看的是裡面那個**真正在叫的名字**。
+- 中文通常「做事的人在前」：「A 一直罵 B」→ 被檢舉的是 A、被影響的是 B。
+- **不確定就說不確定**（target 給 null）。猜錯會讓一個無關的人被通知，
+  寧可回不知道讓管理員去問。
+
+## 證人怎麼挑
+- 只列**事由裡真的提到、而且看起來當時在場**的人。
+- 被提到但只是被拿來當形容或稱呼的（例如「他叫我去給某某幹」裡的某某）**不是證人**。
+- **寧可不給也不要亂給** —— 被列成證人的人會收到私訊問他看到什麼。
+  一個沒關係的人收到那種私訊，比漏掉一個證人糟糕得多。不確定就回空陣列。
+
+## 只回傳這個 JSON
+{"is_report": true/false,
+ "target": 名單編號或 null,
+ "victim": 名單編號、"reporter"（就是講話的人）或 null,
+ "witnesses": [名單編號, ...]  （沒有就給 []）,
+ "confidence": 0.0~1.0,
+ "reason": "一句話說你為什麼這樣判"}
+"""
 
 # 被檢舉的訊息前後要附上幾則「相關的」對話（只含當事雙方，見 tickets.context_around）。
 # 不是愈多愈好：這段會貼進管理頻道，範圍開太大等於把別人的對話一起端出去。
