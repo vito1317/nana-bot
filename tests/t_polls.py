@@ -351,6 +351,19 @@ ck("DDG 的跳轉連結要解開才看得到真網域",
    "uddg" in br0 and "unquote" in br0)
 ck("**把該點哪一個寫進頁面文字最前面**（標籤還不夠）",
    "要訂位／報名的話**先點那個**" in br0)
+print("  ── 按著不放 ──")
+ck("**有 hold 這個動作**（「按住 3 秒確認」那種按鈕）",
+   'kind == "hold"' in br0)
+ck("是真的 mouse down → 等 → up，不是連點",
+   "mouse.down()" in br0 and "mouse.up()" in br0)
+ck("**出錯也要把滑鼠放開**（不然整頁卡在按著的狀態）",
+   br0.count("mouse.up()") >= 2)
+ck("按住有上限", "BROWSER_HOLD_MAX_SEC" in br0)
+cfg0 = (ROOT / "config.py").read_text()
+ck("模型知道有這個動作", '"click|hold|type' in cfg0)
+ck("也知道什麼時候該用", "一般的按鈕用 click 就好" in cfg0)
+ck("按完也要驗落地網域", br0.count("按完之後跑到不該去的地方") == 1)
+
 ck("只在搜尋結果頁做（別的頁標了只是雜訊）",
    browser._tag_results([{"i": 0, "label": "x", "href": "https://a.com/"}],
                         "https://a.com/") == [])

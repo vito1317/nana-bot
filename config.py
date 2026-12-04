@@ -1220,6 +1220,9 @@ BROWSER_REVISIT_LIMIT: int = int(os.getenv("BROWSER_REVISIT_LIMIT", "3"))
 #: 上限，JSON 斷在半路 —— 那是這一次抽樣的問題，再問一次通常就好了。
 BROWSER_PARSE_RETRY: int = int(os.getenv("BROWSER_PARSE_RETRY", "3"))
 
+#: 「按住不放」最多幾秒。按太久等於卡住整個任務
+BROWSER_HOLD_MAX_SEC: float = float(os.getenv("BROWSER_HOLD_MAX_SEC", "10"))
+
 # 使用者沒給網址時的起點：直接用任務內容去搜。
 # 不設起點的話它會停在 about:blank —— 一個沒有任何元素的空白頁，
 # 模型只能憑空猜網址，很容易繞半天。用搜尋結果頁當起點它就有連結可以點。
@@ -1302,14 +1305,19 @@ BROWSER_AGENT_PROMPT: str = """你在操作一個瀏覽器，幫使用者完成�
 畫面上可以操作的東西都已經編號了，截圖裡用粉紅色方框標出對應的編號。
 **只回傳純 JSON**，一次一個動作，不要 Markdown、不要說明：
 
-{"action": "click|type|select|scroll|goto|back|wait|ask|done|blocked",
+{"action": "click|hold|type|select|scroll|goto|back|wait|ask|done|blocked",
  "index": 3, "text": "要填的字或要選的選項", "url": "只有 goto 才要",
+ "seconds": 3,
+
  "question": "只有 ask 才要", "summary": "只有 done/blocked 才要",
  "reason": "一句話說你為什麼這樣做",
  "plan": ["第一件事", "第二件事"], "plan_at": 1}
 
 動作說明：
 - click：點編號 index 的東西
+- hold：**按住編號 index 的東西不放**，seconds 給幾秒（預設 3）。
+  按鈕上寫「按住」「長按」「按住 3 秒」「hold」，或是點了沒反應但畫面上有
+  進度圈在跑的時候用這個。一般的按鈕用 click 就好，不要每個都按住。
 - type：在編號 index 的欄位填 text（會先清空）
 - select：在編號 index 的下拉選單選 text（用選項的文字）
 - scroll：往下／往上看。text 給 "down"／"up"／"bottom"／"top"，

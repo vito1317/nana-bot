@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import asyncio
 import glob
 import logging
@@ -920,6 +921,36 @@ class Session:
             if self._page.url != before:
                 self._typed_here = 0               # 換頁了，重新算填過幾個欄位
             return True, f"點了「{el['label'] or el['tag']}」{note}"
+
+        if kind == "hold":
+            # 「按住 3 秒確認」這種按鈕。用真的 mouse down → 等 → mouse up，
+            # 不是連點 —— 那種按鈕是在聽 pointerdown 之後的計時器。
+            if el is None:
+                return False, f"找不到編號 {idx} 的元素"
+            secs = max(0.3, min(float(act.get("seconds") or 3),
+                                config.BROWSER_HOLD_MAX_SEC))
+            try:
+                box = await self._page.locator(self._sel(idx)).bounding_box(
+                    timeout=config.BROWSER_STEP_TIMEOUT_MS)
+                if not box:
+                    return False, f"「{el['label']}」在畫面上量不到位置"
+                x = box["x"] + box["width"] / 2
+                y = box["y"] + box["height"] / 2
+                await self._page.mouse.move(x, y)
+                await self._page.mouse.down()
+                await asyncio.sleep(secs)
+                await self._page.mouse.up()
+            except PWError as e:
+                # 放開滑鼠再走，不然整個頁面會卡在「按著」的狀態
+                with contextlib.suppress(Exception):
+                    await self._page.mouse.up()
+                return False, f"按不住「{el['label']}」：{str(e)[:100]}"
+            await self._settle()
+            note = await self._follow_new_tab()
+            ok, why = _domain_ok(self._page.url)
+            if not ok:
+                return False, f"按完之後跑到不該去的地方（{why}）"
+            return True, f"按住「{el['label'] or el['tag']}」{secs:g} 秒{note}"
 
         if kind == "type":
             if el is None:
