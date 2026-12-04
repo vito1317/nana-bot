@@ -128,6 +128,65 @@ def _ensure_seats(c: sqlite3.Connection) -> None:
         )""")
 
 
+# ── 訂位要用的個資 ─────────────────────────────────────
+# **這張表裡是真人的姓名電話。** 幾條紅線寫在程式裡，不是寫在 prompt：
+#   • 只在**私訊**裡收（公開頻道問個資本身就是外洩）
+#   • **永遠不進 log**（連長度都不記）
+#   • 一用完就刪：訂位跑完、投票取消、投票被刪，任何一個都刪
+#   • 不寫進對話歷史，所以模型下一輪不會自己複述出來
+
+def _ensure_identity(c: sqlite3.Connection) -> None:
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS identities (
+            message_id INTEGER PRIMARY KEY,
+            user_id    INTEGER NOT NULL,
+            data       TEXT NOT NULL,
+            created_at TEXT
+        )""")
+
+
+def save_identity(message_id: int, user_id: int, data: str) -> bool:
+    """記下訂位要填的資料。回 False 代表沒存成（呼叫端要自己再問一次）。"""
+    data = (data or "").strip()[:config.POLL_IDENTITY_MAX]
+    if not data:
+        return False
+    try:
+        with _connect() as c:
+            _ensure_identity(c)
+            c.execute(
+                "INSERT OR REPLACE INTO identities"
+                " (message_id, user_id, data, created_at) VALUES (?,?,?,?)",
+                (message_id, user_id, data,
+                 datetime.now().isoformat(timespec="seconds")))
+        return True
+    except sqlite3.Error as e:
+        # 連錯誤訊息都不要帶到 data
+        logger.warning("存訂位資料失敗：%s", type(e).__name__)
+        return False
+
+
+def identity_for(message_id: int) -> str:
+    try:
+        with _connect() as c:
+            _ensure_identity(c)
+            row = c.execute("SELECT data FROM identities WHERE message_id=?",
+                            (message_id,)).fetchone()
+            return row["data"] if row else ""
+    except sqlite3.Error:
+        return ""
+
+
+def drop_identity(message_id: int) -> None:
+    """用完就刪。訂完、取消、投票被刪都要走這裡。"""
+    try:
+        with _connect() as c:
+            _ensure_identity(c)
+            c.execute("DELETE FROM identities WHERE message_id=?",
+                      (message_id,))
+    except sqlite3.Error as e:
+        logger.warning("刪訂位資料失敗：%s", type(e).__name__)
+
+
 def set_seats(message_id: int, user_id: int, seats: int,
               by: int | None = None) -> None:
     """某個人在這場投票裡代表幾個人。
@@ -212,6 +271,10 @@ def watchlist(limit: int | None = None) -> list[sqlite3.Row]:
 
 
 def settle(message_id: int, status: str, note: str = "") -> None:
+    # 不是 DONE 就表示這件事不會做了 —— 個資立刻刪。
+    # DONE 的要等任務真的跑完才刪（訂位正要用到它），見 _run_poll_followup
+    if status != DONE:
+        drop_identity(message_id)
     try:
         with _connect() as c:
             c.execute("UPDATE followups SET status=?, note=? WHERE message_id=?",
@@ -221,7 +284,8 @@ def settle(message_id: int, status: str, note: str = "") -> None:
 
 
 def forget(message_id: int) -> None:
-    """投票被刪掉了 —— 後續任務跟著取消。"""
+    """投票被刪掉了 —— 後續任務跟著取消，**他的個資也一起刪**。"""
+    drop_identity(message_id)
     try:
         with _connect() as c:
             c.execute("DELETE FROM followups WHERE message_id=?", (message_id,))
@@ -605,8 +669,35 @@ def preview(task: str) -> str:
     return fill(task, PLACEHOLDER_DEMO) if has_placeholder(task) else task
 
 
+def precheck_task(after: str, question: str, heads: int = 0) -> str:
+    """**開投票之前**先去確認那件事做不做得成。
+
+    順序是他定的：先查有沒有位 → 再問個資 → 才開投票。理由很直接 ——
+    那天根本沒位的話，叫一千個人投票是白費工，投完也只能回來跟他說沒位。
+
+    這裡**只准查**。人數還沒出來（投票還沒開），這時候填表單送出去
+    一定是錯的人數。
+    """
+    want = preview(after) if has_placeholder(after) else after
+    head_line = (f"大概 **{heads} 位**（實際人數要等投票結果，可能更多）"
+                 if heads else "人數還不確定")
+    return (
+        f"先去確認一件事：**{want}** 這件事現在做不做得成。\n\n"
+        f"（背景：他要開投票統計「{question}」，{head_line}。\n"
+        f"　投票還沒開，所以**現在不是去訂的時候**。）\n\n"
+        f"請照這個順序：\n"
+        f"1. **只要查有沒有位子／名額**。找官網上的訂位頁、空位表、"
+        f"可選日期都可以。\n"
+        f"2. **絕對不要送出任何表單、不要真的訂下去、不要填他的個人資料。**"
+        f"這一趟只是確認，人數都還沒出來。\n"
+        f"3. 查不到線上訂位的話就講「查不到線上訂位」，不要自己亂猜有沒有位。\n\n"
+        f"回報的時候講清楚：**那天那個時段到底有沒有位**、"
+        f"最多可以訂幾位、有沒有什麼限制（低消、時限、要訂金）。"
+    )
+
+
 def task_with_result(task: str, winner: str, question: str,
-                     heads: int = 0) -> str:
+                     heads: int = 0, identity: str = "") -> str:
     """填好佔位符，再把這件事變成一張清楚的工單。
 
     **人數一定要寫進去。** 後續任務十之八九是訂位／報名這種要填人數的事，
@@ -625,9 +716,12 @@ def task_with_result(task: str, winner: str, question: str,
         f"大家投出來的是「{winner}」{head_line}。就照這個結果去做。）\n"
         f"\n請照這個順序：\n"
         f"1. **先查有沒有位子**（{people} 位）。還沒確定日期時間就先問他。\n"
-        f"2. 有位子 → 填資料。需要姓名、電話這種個人資料時**問他本人**，"
-        f"絕對不要自己編一個。\n"
-        f"3. **送出之前一定要先問過他**，他說可以才按下去。\n"
-        f"4. **沒有位子 → 不要硬訂、也不要自己改日期或改人數。** "
-        f"回來跟他講「那天沒位了」，讓他決定要換時間還是換一家。\n"
-        f"\n不管最後有沒有訂成，都要跟他講結果。")
+        + (f"2. 有位子 → 填資料。**他的資料在這裡，照抄就好**：\n{identity}\n"
+           "　這裡沒有的欄位**問他本人**，絕對不要自己編一個。\n"
+           if identity else
+           "2. 有位子 → 填資料。需要姓名、電話這種個人資料時**問他本人**，"
+           "絕對不要自己編一個。\n") +
+        "3. **送出之前一定要先問過他**，他說可以才按下去。\n"
+        "4. **沒有位子 → 不要硬訂、也不要自己改日期或改人數。** "
+        "回來跟他講「那天沒位了」，讓他決定要換時間還是換一家。\n"
+        "\n不管最後有沒有訂成，都要跟他講結果。")

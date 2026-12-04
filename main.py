@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import io
 import os
 import logging
@@ -3337,15 +3338,21 @@ async def narrate_step(dest, step: browser.Step) -> None:
 
 async def run_browse_task(dest, user_id: int, task: str, url: str = "",
                           delegate_id: int | None = None,
-                          delegate_name: str = "", search_hint: str = ""):
+                          delegate_name: str = "", search_hint: str = "",
+                          secret: str = ""):
     """背景執行一次瀏覽任務，做完把結果和截圖送到頻道。
 
     delegate_id：這件事是幫誰辦的（「幫 @虫合 掛號」時就是虫合）。
     需要資料或要確認送出時會 tag 他，他回的話也能接回這個任務。
+
+    secret：**task 裡面有個資的時候一定要帶**。帶了之後 task 原文就不會
+    進 log、也不會被寫進對話歷史（不然他的電話會變成聊天記錄，下一輪模型
+    還會自己複述出來）。傳一句不含個資的描述進來替代它。
     """
     if getattr(dest, "id", None):
         _last_channel_of[user_id] = dest.id
-    logger.info("🖥️ 開始瀏覽任務 │ user=%d │ %s%s%s", user_id, task[:60],
+    shown = secret or task
+    logger.info("🖥️ 開始瀏覽任務 │ user=%d │ %s%s%s", user_id, shown[:60],
                 f" │ {url}" if url else "",
                 f" │ 幫 {delegate_name}({delegate_id}) 辦" if delegate_id else "")
     stats.bump(stats.BROWSE)
@@ -3411,13 +3418,16 @@ async def run_browse_task(dest, user_id: int, task: str, url: str = "",
         u = bot.get_user(user_id)
         name = u.display_name if u else "他"
         session = conv_manager.get_session(user_id, getattr(dest, "id", 0))
-        session.add_message("user", f"[{name}] 說：（請你上網幫我：{task}）")
-        session.add_message("assistant", result.summary or result.question
-                            or "（我去看過了，把畫面傳給你了）")
+        session.add_message("user", f"[{name}] 說：（請你上網幫我：{shown}）")
+        session.add_message("assistant",
+                            "（我去幫他辦完了，細節不留在聊天記錄裡）" if secret
+                            else (result.summary or result.question
+                                  or "（我去看過了，把畫面傳給你了）"))
     except Exception as e:  # noqa: BLE001
         logger.debug("寫入瀏覽對話歷史失敗（忽略）：%s", e)
 
     asyncio.create_task(learn_from_browse(user_id, task, result))
+    return result
 
 
 async def send_browse_video(dest, user_id: int, result: browser.Result) -> None:
@@ -5921,10 +5931,16 @@ def _poll_preview(sp: polls.Spec, channel, opener, seats=None) -> discord.Embed:
                     inline=True)
     if sp.after:
         embed.add_field(
-            name="🤖 投完之後我會接著做",
+            name="🤖 開之前我會先去查有沒有位子",
+            value=("**有位子才開投票** —— 訂不到的話，叫大家投也沒什麼用。\n"
+                   "-# 查的過程就在這個頻道跑，大家看得到。"
+                   "這一趟**只查不訂**。"),
+            inline=False)
+        embed.add_field(
+            name="🗳️ 投完之後我會接著做",
             value=(f"{polls.preview(sp.after)}\n"
                    f"-# 只有在**有人投票而且沒有平手**的時候才會做。\n"
-                   f"-# 需要你的個人資料時我**私訊**問你，"
+                   f"-# 訂位要填的資料我用**只有你看得到的表單**問，"
                    f"**送出前也一定會先問過你**才按下去。"),
             inline=False)
     if seats:
@@ -5973,35 +5989,26 @@ class PollConfirmView(discord.ui.View):
                 await self.msg.edit(content="-# 太久沒回應，這個投票就先不開了 🌸",
                                     view=self)
 
-    @discord.ui.button(label="🗳️ 開下去", style=discord.ButtonStyle.success)
-    async def go(self, _b: discord.ui.Button,
-                 interaction: discord.Interaction) -> None:
-        for item in self.children:
-            item.disabled = True
-        self.stop()
-        sp = self.sp
-        # 按下去的這一刻再檢查一次權限 —— 從送出預覽到他按確認之間，
-        # 權限可能已經被改掉了
-        allowed = polls.may_open(interaction.user, self.channel,
-                                 self.channel.guild.me)
-        if not allowed.ok:
-            await interaction.response.edit_message(
-                content=f"開不成 🥲 {allowed.why}", embed=None, view=self)
-            return
+    @property
+    def heads(self) -> int:
+        """開之前先講好的人數（查位子要用，實際人數等投票結果）。"""
+        return sum(n for _, n in self.seats)
 
+    async def post(self):
+        """真的把投票貼出去。回 (訊息, 要補在後面的字)；貼不出來就 (None, 原因)。"""
+        sp = self.sp
         try:
             sent = await self.channel.send(
                 content=polls.OPENER_MARK.format(user_id=self.opener_id),
                 poll=polls.build(sp))
         except discord.HTTPException as e:
             logger.warning("🗳️ 開投票失敗：%s", e)
-            await interaction.response.edit_message(
-                content=f"開不成 🥲（{e}）", embed=None, view=self)
-            return
+            return None, f"開不成 🥲（{e}）"
 
         polls.take_slot(self.opener_id, self.channel.id)
         logger.info("🗳️ %s 開了投票 │ #%s │ %s │ %d 個選項 │ %s%s",
-                    interaction.user.display_name, self.channel.name,
+                    self.channel.guild.get_member(self.opener_id)
+                    or self.opener_id, self.channel.name,
                     sp.question[:40], len(sp.options),
                     polls.duration_text(sp.hours),
                     f" │ 後續：{sp.after[:40]}" if sp.after else "")
@@ -6026,8 +6033,38 @@ class PollConfirmView(discord.ui.View):
         if seat_lines:
             extra += ("\n🪑 " + "、".join(seat_lines)
                       + "\n-# 他們投了才算進人數。")
+        return sent, extra
+
+    @discord.ui.button(label="🗳️ 開下去", style=discord.ButtonStyle.success)
+    async def go(self, _b: discord.ui.Button,
+                 interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        # 按下去的這一刻再檢查一次權限 —— 從送出預覽到他按確認之間，
+        # 權限可能已經被改掉了
+        allowed = polls.may_open(interaction.user, self.channel,
+                                 self.channel.guild.me)
+        if not allowed.ok:
+            await interaction.response.edit_message(
+                content=f"開不成 🥲 {allowed.why}", embed=None, view=self)
+            return
+
+        # **有後續任務的話，先去查有沒有位子再說。**
+        # 那天根本訂不到的話，叫一千個人投票是白費工 —— 投完也只能回來講沒位。
+        if self.sp.after:
+            await interaction.response.edit_message(
+                content="🔎 好，我**先去查有沒有位子**，查完私訊你。\n"
+                        "-# 有位子才開投票，順便先問你訂位要填的資料，"
+                        "這樣投完我就能直接訂下去。",
+                embed=None, view=self)
+            asyncio.create_task(_poll_precheck(self, interaction.user))
+            return
+
+        sent, extra = await self.post()
         await interaction.response.edit_message(
-            content=f"🗳️ 開好了 → {sent.jump_url}{extra}", embed=None, view=self)
+            content=(f"🗳️ 開好了 → {sent.jump_url}{extra}"
+                     if sent else extra), embed=None, view=self)
 
     @discord.ui.button(label="算了", style=discord.ButtonStyle.secondary)
     async def cancel(self, _b: discord.ui.Button,
@@ -6037,6 +6074,207 @@ class PollConfirmView(discord.ui.View):
         self.stop()
         await interaction.response.edit_message(
             content="好，那就不開 🌸", embed=None, view=self)
+
+
+# ── 開投票之前：先查有沒有位 → 問訂位資料 → 才開 ──────────
+
+async def _read_precheck(result) -> tuple[str, str]:
+    """那一趟到底查到有沒有位。看不出來就回 unknown，**不要猜**。"""
+    report = ((getattr(result, "summary", "") or "")
+              + "\n" + (getattr(result, "question", "") or "")).strip()
+    if getattr(result, "status", "") in ("error", "blocked"):
+        return "unknown", "這趟沒跑完"
+    if not report:
+        return "unknown", "沒查到東西"
+    try:
+        raw = await llm_client.chat_completion(
+            [{"role": "user",
+              "content": config.POLL_PRECHECK_PROMPT.format(report=report[:2500])}],
+            force_json=True, base_url=config.GEMMA4_BASE_URL,
+            model=config.GEMMA4_MODEL)
+        d = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        v = str(d.get("verdict") or "unknown").strip().lower()
+        return (v if v in ("ok", "full", "unknown") else "unknown",
+                str(d.get("why") or "")[:40])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("🔎 查位結果判讀失敗：%s", e)
+        return "unknown", "判讀不出來"
+
+
+class BookingIdentityModal(discord.ui.Modal):
+    """訂位要填的資料。
+
+    **用 Modal 而不是叫他回一則訊息**，因為訊息會變成聊天記錄 ——
+    會進頻道、進對話歷史、也可能被我寫進 log。Modal 填的東西只在
+    這一次互動裡，只有他自己看得到，直接進資料庫，中間不經過任何訊息。
+    """
+
+    def __init__(self, view: "PollConfirmView", done) -> None:
+        super().__init__(title="訂位要填的資料")
+        self._view = view
+        self._done = done
+        self.add_item(discord.ui.InputText(
+            label="訂位人姓名", placeholder="店家要填的那個名字",
+            max_length=40))
+        self.add_item(discord.ui.InputText(
+            label="聯絡電話", placeholder="09xx-xxx-xxx", max_length=30))
+        self.add_item(discord.ui.InputText(
+            label="還有什麼要我填的嗎？（選填）",
+            placeholder="例：靠窗、有素食、小孩要兒童椅",
+            style=discord.InputTextStyle.long, required=False, max_length=200))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # **這三個值從頭到尾不進 log。** 只有「存了沒」這件事會被記下來。
+        vals = [(i.value or "").strip() for i in self.children]
+        data = "\n".join(f"{k}：{v}" for k, v in
+                          zip(("訂位人", "電話", "備註"), vals) if v)
+        await interaction.response.defer()
+        sent, extra = await self._view.post()
+        if sent is None:
+            await interaction.followup.send(extra)
+            return
+        kept = polls.save_identity(sent.id, interaction.user.id, data)
+        logger.info("🗳️ 投票 #%d 的訂位資料：%s", sent.id,
+                    "記下來了" if kept else "存不起來，到時候再問一次")
+        await interaction.followup.send(
+            f"🗳️ 投票開好了 → {sent.jump_url}{extra}\n"
+            + ("-# 訂位資料我記著了，投完直接幫你訂，**送出前還是會先問過你**。\n"
+               "-# 訂完（或這個投票取消、被刪掉）我就把它刪掉。"
+               if kept else "-# 資料沒存起來 🥲 到時候要訂的時候我再問你一次。"))
+        self._done.set()
+
+
+class BookingIdentityView(discord.ui.View):
+    """「要先把訂位資料給我嗎？」—— 給了投完就能直接訂，不給也不擋。"""
+
+    def __init__(self, view: "PollConfirmView", done) -> None:
+        super().__init__(timeout=config.POLL_IDENTITY_WAIT_MIN * 60)
+        self._view = view
+        self._done = done
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self._view.opener_id:
+            await interaction.response.send_message(
+                "這是別人的投票喔 🌸", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="📝 填訂位資料", style=discord.ButtonStyle.primary)
+    async def fill(self, _b: discord.ui.Button,
+                   interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.send_modal(
+            BookingIdentityModal(self._view, self._done))
+
+    @discord.ui.button(label="先不填，投完再問我",
+                       style=discord.ButtonStyle.secondary)
+    async def later(self, _b: discord.ui.Button,
+                    interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.defer()
+        await _open_without_identity(self._view, interaction.followup.send)
+        self._done.set()
+
+
+class PollPrecheckView(discord.ui.View):
+    """查到沒位（或查不出來）時問他：還是要開嗎？"""
+
+    def __init__(self, view: "PollConfirmView", done) -> None:
+        super().__init__(timeout=config.POLL_IDENTITY_WAIT_MIN * 60)
+        self._view = view
+        self._done = done
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self._view.opener_id
+
+    @discord.ui.button(label="還是開", style=discord.ButtonStyle.primary)
+    async def anyway(self, _b: discord.ui.Button,
+                     interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.defer()
+        await _open_without_identity(self._view, interaction.followup.send)
+        self._done.set()
+
+    @discord.ui.button(label="那就算了", style=discord.ButtonStyle.secondary)
+    async def drop(self, _b: discord.ui.Button,
+                   interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.edit_message(
+            content="好，那就先不開 🌸\n"
+                    "-# 想換時間或換一家再跟我說一次就可以。", view=self)
+        self._done.set()
+
+
+async def _open_without_identity(view: "PollConfirmView", say) -> None:
+    sent, extra = await view.post()
+    if sent is None:
+        await say(extra)
+        return
+    await say(f"🗳️ 投票開好了 → {sent.jump_url}{extra}\n"
+              f"-# 要訂的時候我再私訊問你要填什麼資料。")
+
+
+async def _poll_precheck(view: "PollConfirmView", user) -> None:
+    """**先查有沒有位 → 再問訂位資料 → 才開投票。**
+
+    順序是有道理的：那天根本訂不到的話，叫一千個人投一場訂不到的票是
+    白費工，投完也只能回來跟他說沒位。資料先問好，投完才不用再把他挖起來。
+
+    **查位子這一趟是公開跑的**（就在那個頻道裡，大家看得到她一步一步操作）——
+    這一趟本來就不碰任何個人資料，work order 裡白紙黑字寫著不准填、不准送出。
+    唯一藏起來的是後面那張**填訂位資料的表單**，那個走 Modal，只有他看得到。
+    """
+    sp = view.sp
+    done = asyncio.Event()
+    dest = view.channel
+    with contextlib.suppress(discord.HTTPException):
+        await dest.send(
+            f"<@{view.opener_id}> 🔎 開投票之前，我先去看看"
+            f"「{polls.preview(sp.after)}」現在有沒有位子。\n"
+            f"-# 這一趟**只查不訂** —— 人數要等投票結果才知道。")
+
+    result = await run_browse_task(dest, user.id,
+                                   polls.precheck_task(sp.after, sp.question,
+                                                       view.heads))
+    verdict, why = await _read_precheck(result)
+    logger.info("🔎 查位子 │ 投票「%s」 │ %s（%s）", sp.question[:30], verdict, why)
+
+    if verdict != "ok":
+        head = ("🥲 查到的是**那天沒位子**" if verdict == "full"
+                else "🤔 我**查不出來**有沒有位子")
+        await dest.send(
+            f"<@{view.opener_id}> {head}{f'（{why}）' if why else ''}。\n"
+            f"投票我先**沒有開**——訂不到的話，叫大家投也沒什麼用。\n"
+            f"-# 要換時間、換一家，直接跟我講一次就好；"
+            f"或是你要照開也可以。",
+            view=PollPrecheckView(view, done))
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(done.wait(),
+                                   config.POLL_IDENTITY_WAIT_MIN * 60)
+        return
+
+    await dest.send(
+        f"<@{view.opener_id}> ✅ 查到**有位子**{f'（{why}）' if why else ''}！\n"
+        f"那在開投票之前，先把訂位要填的資料給我吧 —— "
+        f"投完我就能直接訂下去，不用再把你挖起來。\n"
+        f"-# 點下面那個按鈕，**表單只有你看得到**，"
+        f"填的東西不會變成訊息、也不會進我的記錄。",
+        view=BookingIdentityView(view, done))
+    try:
+        await asyncio.wait_for(done.wait(), config.POLL_IDENTITY_WAIT_MIN * 60)
+    except asyncio.TimeoutError:
+        # 他跑去忙了 —— 不要因此就不開投票，那更糟
+        logger.info("🗳️ 等訂位資料逾時，先把投票開了")
+        await _open_without_identity(view, dest.send)
+
 
 
 async def handle_poll_request(message: discord.Message, spec: dict) -> None:
@@ -8404,16 +8642,20 @@ async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
         polls.settle(mid, polls.SKIPPED, "私訊不通，沒有在公開頻道問個資")
         return
 
+    # 開投票之前先問好的訂位資料（有的話）。**用完就刪。**
+    identity = polls.identity_for(mid)
     asyncio.create_task(_run_poll_followup(
         dm, opener_id,
-        polls.task_with_result(task, winner, msg.poll.question.text, heads),
-        winner=winner, heads=heads))
+        polls.task_with_result(task, winner, msg.poll.question.text, heads,
+                               identity),
+        winner=winner, heads=heads, mid=mid, secret=bool(identity)))
     logger.info("🗳️ 投票 #%d 收盤 → %s（%d 位），後續任務已在私訊開跑",
                 mid, winner, heads)
 
 
 async def _run_poll_followup(dm, opener_id: int, task: str, *,
-                             winner: str, heads: int) -> None:
+                             winner: str, heads: int, mid: int = 0,
+                             secret: bool = False) -> None:
     """跑投票的後續任務，**不管成不成功都要回報下令的人**。
 
     `run_browse_task` 本來就會把結果送回來，但它自己整個掛掉的時候不會 ——
@@ -8421,7 +8663,11 @@ async def _run_poll_followup(dm, opener_id: int, task: str, *,
     然後什麼都沒發生，連「失敗了」都沒有。沉默是最糟的回報。
     """
     try:
-        await run_browse_task(dm, opener_id, task)
+        # task 裡有他的姓名電話時一定要帶 secret —— 不然會進 log、進對話歷史
+        await run_browse_task(
+            dm, opener_id, task,
+            secret=f"（去處理「{winner}」的訂位，內容裡有他的個資所以不記）"
+            if secret else "")
     except Exception as e:  # noqa: BLE001
         logger.exception("🗳️ 投票後續任務整個失敗：%s", e)
         with contextlib.suppress(discord.HTTPException):
@@ -8431,6 +8677,10 @@ async def _run_poll_followup(dm, opener_id: int, task: str, *,
                 + f"的時候整個卡住了，這次沒辦法幫你弄完。\n"
                 f"-# 出錯的地方：{str(e)[:300]}\n"
                 f"-# **沒有送出任何東西**，你再跟我說一次我可以重來。")
+    finally:
+        # 不管成功、失敗、還是整個炸掉，**他的個資到這裡就沒用了**
+        if mid:
+            polls.drop_identity(mid)
 
 
 @close_polls.before_loop

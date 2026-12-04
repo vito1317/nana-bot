@@ -516,6 +516,31 @@ POLL_FINALIZE_GRACE_MIN: int = int(os.getenv("POLL_FINALIZE_GRACE_MIN", "10"))
 #: 每一輪最多盯幾個還沒收掉的投票（每個要一次 fetch_message）。
 #: 清單上只有掛了後續任務或設過席次的投票，正常不會多。
 POLL_WATCH_MAX: int = int(os.getenv("POLL_WATCH_MAX", "20"))
+
+#: 訂位要填的個資最多存多長。存這個是為了投票結束後能直接訂下去，
+#: 不用再把人挖起來回訊息。只在私訊裡收、不進 log、用完就刪。
+POLL_IDENTITY_MAX: int = int(os.getenv("POLL_IDENTITY_MAX", "300"))
+
+#: 問完個資等他回話的時間，超過就當他不給（投票照開，訂的時候再問）
+POLL_IDENTITY_WAIT_MIN: int = int(os.getenv("POLL_IDENTITY_WAIT_MIN", "30"))
+
+#: 判斷「先去查有沒有位」那一趟到底查到有沒有位
+POLL_PRECHECK_PROMPT: str = """你要判斷一份「去查有沒有位子」的回報，結論到底是什麼。
+
+回報內容：
+---
+{report}
+---
+
+只回 JSON：
+{{"verdict": "ok" | "full" | "unknown", "why": "一句話，20 字以內"}}
+
+- ok      = 查到那個時段**有位子**可以訂
+- full    = 查到那個時段**沒位子**（客滿、額滿、不開放）
+- unknown = 沒查到、要打電話問、網站壞掉、看不出來
+
+**看不出來就回 unknown，不要猜。**猜 ok 的代價是叫一千個人投一場訂不到的票；
+猜 full 的代價是明明有位卻取消了聚會。"""
 # 「結束那個投票」時往回翻幾則訊息找
 POLL_SEARCH_BACK: int = int(os.getenv("POLL_SEARCH_BACK", "80"))
 # 一個人最多能代表幾位（「毛毛站兩位」）。設上限是因為這個數字會變成

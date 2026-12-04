@@ -297,6 +297,48 @@ ck("有名單就算沒後續任務也要追蹤", "if sp.after or seat_lines:" in
 ck("模型知道開投票可以帶 people", "people 也要一起帶" in
    (ROOT / "config.py").read_text())
 
+print("  ── 先查位子 → 問資料 → 才開投票 ──")
+pre = polls.precheck_task("去鼎泰豐的官網訂位", "12/19 去鼎泰豐？", 4)
+ck("**這一趟只准查**", "只要查有沒有位子" in pre)
+ck("不准送出、不准填個資、不准真的訂",
+   "不要送出任何表單" in pre and "不要填他的個人資料" in pre)
+ck("查不到就說查不到，不要猜", "不要自己亂猜" in pre)
+ck("先講好的人數要帶進去（但說清楚只是估）",
+   "4 位" in pre and "實際人數要等投票結果" in pre)
+ck("有後續任務才先查", "if self.sp.after:" in main)
+ck("**查的過程公開在頻道跑**（不是私訊）",
+   "dest = view.channel" in main and "run_browse_task(dest" in main)
+ck("沒位就不開投票", "投票我先**沒有開**" in main)
+ck("沒位也要問他要不要照開", "class PollPrecheckView" in main)
+ck("查不出來不要當成有位", 'if verdict != "ok":' in main)
+
+print("  ── 訂位資料：存得住，也刪得掉 ──")
+ck("**填的表單只有他看得到**（Modal，不是叫他回訊息）",
+   "class BookingIdentityModal" in main
+   and "send_modal" in main)
+polls.save_identity(991, 7, "訂位人：王小明\n電話：0912345678")
+ck("存得起來", "王小明" in polls.identity_for(991))
+ck("存完要刪得掉", (polls.drop_identity(991) or polls.identity_for(991)) == "")
+polls.save_identity(992, 7, "訂位人：A")
+polls.remember(992, 1, 2, 7, "q", "t", datetime.now() + timedelta(hours=1))
+polls.forget(992)
+ck("**投票被刪 → 個資一起刪**", polls.identity_for(992) == "")
+polls.save_identity(993, 7, "訂位人：B")
+polls.settle(993, polls.SKIPPED, "不做了")
+ck("**不做了 → 個資一起刪**", polls.identity_for(993) == "")
+ck("訂完也要刪", "polls.drop_identity(mid)" in main)
+ck("空的不要存", polls.save_identity(994, 7, "   ") is False)
+ck("有資料就直接寫進工單，不用再問他一次",
+   "照抄就好" in polls.task_with_result("訂位", "A", "去哪", 2, "電話：09xx"))
+ck("沒資料就維持「問他本人」",
+   "問他本人" in polls.task_with_result("訂位", "A", "去哪", 2))
+mod = main[main.index("class BookingIdentityModal"):
+           main.index("class BookingIdentityView")]
+ck("**個資不准進 log**", "logger" in mod and "data" not in
+   mod[mod.index("logger.info"):mod.index("logger.info") + 160])
+ck("帶個資的瀏覽任務不寫進對話歷史",
+   "secret=f" in main and "細節不留在聊天記錄裡" in main)
+
 # ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
 wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)
 ck("**工單第一步是先查有沒有位**", "先查有沒有位子" in wo)
