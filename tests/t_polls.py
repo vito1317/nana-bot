@@ -339,6 +339,23 @@ ck("**個資不准進 log**", "logger" in mod and "data" not in
 ck("帶個資的瀏覽任務不寫進對話歷史",
    "secret=f" in main and "細節不留在聊天記錄裡" in main)
 
+print("  ── 訂位那趟公開跑，但個資不跟著出去 ──")
+ck("**資料給過了就公開在頻道跑**", "if identity:" in main
+   and "_run_poll_followup(\n            channel," in main)
+ck("還沒給資料就整趟回私訊（她要開口問）",
+   "還沒有資料 → 整趟回私訊跑" in main)
+ck("**模型寫的 summary 要再塗一次**", "redact: tuple" in main
+   and "（他給的資料）" in main)
+ck("塗的是他真的填的那幾行",
+   "redact=tuple(identity.splitlines())" in main)
+ck("太短的字串不塗（會把整句話塗爛）", "if len(word) < 2:" in main)
+pub = polls.task_with_result("訂位", "A", "去哪", 2, "電話：09xx", public=True)
+ck("公開跑的時候叫它不要念出個資", "不要在回報裡把它們念出來" in pub)
+ck("缺資料要私訊問，不要在頻道問", "**私訊**問他" in pub)
+ck("私訊跑的時候不用加這段",
+   "不要在回報裡把它們念出來" not in
+   polls.task_with_result("訂位", "A", "去哪", 2, "電話：09xx"))
+
 # ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
 wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)
 ck("**工單第一步是先查有沒有位**", "先查有沒有位子" in wo)

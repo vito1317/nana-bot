@@ -3339,7 +3339,7 @@ async def narrate_step(dest, step: browser.Step) -> None:
 async def run_browse_task(dest, user_id: int, task: str, url: str = "",
                           delegate_id: int | None = None,
                           delegate_name: str = "", search_hint: str = "",
-                          secret: str = ""):
+                          secret: str = "", redact: tuple = ()):
     """背景執行一次瀏覽任務，做完把結果和截圖送到頻道。
 
     delegate_id：這件事是幫誰辦的（「幫 @虫合 掛號」時就是虫合）。
@@ -3348,6 +3348,10 @@ async def run_browse_task(dest, user_id: int, task: str, url: str = "",
     secret：**task 裡面有個資的時候一定要帶**。帶了之後 task 原文就不會
     進 log、也不會被寫進對話歷史（不然他的電話會變成聊天記錄，下一輪模型
     還會自己複述出來）。傳一句不含個資的描述進來替代它。
+
+    redact：回報裡不准出現的字串（就是那些個資）。畫面和錄影 `browser.py`
+    自己擋得住，但 **summary 是模型寫的** —— 它很可能順手把訂位人姓名
+    念出來。公開頻道貼那個等於前面擋的都白擋了，所以在這裡再塗一次。
     """
     if getattr(dest, "id", None):
         _last_channel_of[user_id] = dest.id
@@ -3408,6 +3412,12 @@ async def run_browse_task(dest, user_id: int, task: str, url: str = "",
                 f" │ 停在 {result.url[:80]}" if result.url else "",
                 f" │ 問：{result.question[:120]}" if result.question else "",
                 f" │ 錄影 {result.video}" if result.video else "")
+    for word in redact:
+        word = (word or "").strip()
+        if len(word) < 2:
+            continue
+        result.summary = (result.summary or "").replace(word, "（他給的資料）")
+        result.question = (result.question or "").replace(word, "（他給的資料）")
     await deliver_browse(dest, user_id, result, task=task, delegate_id=delegate_id)
     await send_browse_video(dest, user_id, result)
 
@@ -8621,8 +8631,34 @@ async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
 
     winner = result.winners[0]
     heads = result.winner_heads
-    # **個資不能在公開頻道問。** 後續任務十之八九要填姓名電話，
-    # 所以整個任務搬到私訊裡跑 —— 連截圖都不會落到那個一千人的頻道。
+    # 開投票之前先問好的訂位資料（有的話）。**用完就刪。**
+    identity = polls.identity_for(mid)
+
+    # **資料已經有了 → 公開在頻道裡跑**，大家看得到她怎麼訂。
+    # 她不需要再開口問任何個資，而真的打進欄位的那幾步 browser.py 自己
+    # 會停播、停截圖、不傳錄影；模型寫的 summary 再由 redact 塗一次。
+    #
+    # **還沒有資料 → 整趟回私訊跑。** 那種情況她一定要開口問姓名電話，
+    # 在一千人的頻道問就是幫他公開個資。
+    if identity:
+        logger.info("🗳️ 投票 #%d 收盤 → %s（%d 位），"
+                    "資料先問過了，後續任務公開在 #%s 跑",
+                    mid, winner, heads, getattr(channel, "name", "?"))
+        with contextlib.suppress(discord.HTTPException):
+            await channel.send(
+                f"<@{opener_id}> 🤖 我這就去「{polls.fill(task, winner)}」"
+                + (f"，**{heads} 位**。" if heads else "。")
+                + "\n-# 你先給過我的資料我直接填，"
+                  "**填到那幾格畫面會停下來**（不公開你的個資）。"
+                  "\n-# **送出之前一樣會先問過你。**")
+        asyncio.create_task(_run_poll_followup(
+            channel, opener_id,
+            polls.task_with_result(task, winner, msg.poll.question.text, heads,
+                                   identity, public=True),
+            winner=winner, heads=heads, mid=mid, secret=True,
+            redact=tuple(identity.splitlines())))
+        return
+
     dm = None
     try:
         user = bot.get_user(opener_id) or await bot.fetch_user(opener_id)
@@ -8642,20 +8678,17 @@ async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
         polls.settle(mid, polls.SKIPPED, "私訊不通，沒有在公開頻道問個資")
         return
 
-    # 開投票之前先問好的訂位資料（有的話）。**用完就刪。**
-    identity = polls.identity_for(mid)
     asyncio.create_task(_run_poll_followup(
         dm, opener_id,
-        polls.task_with_result(task, winner, msg.poll.question.text, heads,
-                               identity),
-        winner=winner, heads=heads, mid=mid, secret=bool(identity)))
+        polls.task_with_result(task, winner, msg.poll.question.text, heads),
+        winner=winner, heads=heads, mid=mid))
     logger.info("🗳️ 投票 #%d 收盤 → %s（%d 位），後續任務已在私訊開跑",
                 mid, winner, heads)
 
 
 async def _run_poll_followup(dm, opener_id: int, task: str, *,
                              winner: str, heads: int, mid: int = 0,
-                             secret: bool = False) -> None:
+                             secret: bool = False, redact: tuple = ()) -> None:
     """跑投票的後續任務，**不管成不成功都要回報下令的人**。
 
     `run_browse_task` 本來就會把結果送回來，但它自己整個掛掉的時候不會 ——
@@ -8665,7 +8698,7 @@ async def _run_poll_followup(dm, opener_id: int, task: str, *,
     try:
         # task 裡有他的姓名電話時一定要帶 secret —— 不然會進 log、進對話歷史
         await run_browse_task(
-            dm, opener_id, task,
+            dm, opener_id, task, redact=redact,
             secret=f"（去處理「{winner}」的訂位，內容裡有他的個資所以不記）"
             if secret else "")
     except Exception as e:  # noqa: BLE001

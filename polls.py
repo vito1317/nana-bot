@@ -697,7 +697,8 @@ def precheck_task(after: str, question: str, heads: int = 0) -> str:
 
 
 def task_with_result(task: str, winner: str, question: str,
-                     heads: int = 0, identity: str = "") -> str:
+                     heads: int = 0, identity: str = "",
+                     public: bool = False) -> str:
     """填好佔位符，再把這件事變成一張清楚的工單。
 
     **人數一定要寫進去。** 後續任務十之八九是訂位／報名這種要填人數的事，
@@ -724,4 +725,7 @@ def task_with_result(task: str, winner: str, question: str,
         "3. **送出之前一定要先問過他**，他說可以才按下去。\n"
         "4. **沒有位子 → 不要硬訂、也不要自己改日期或改人數。** "
         "回來跟他講「那天沒位了」，讓他決定要換時間還是換一家。\n"
-        "\n不管最後有沒有訂成，都要跟他講結果。")
+        + ("\n**這是公開頻道，很多人看得到。** 他的姓名電話照填沒關係，"
+           "但**不要在回報裡把它們念出來**；還缺什麼資料就**私訊**問他，"
+           "不要在這個頻道問。\n" if public else "")
+        + "\n不管最後有沒有訂成，都要跟他講結果。")
