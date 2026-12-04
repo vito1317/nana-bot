@@ -305,6 +305,17 @@ ck("**先用搜尋找訂位連結，不要猜官網路徑**",
 ck("講清楚為什麼不能猜（會被踢回首頁然後來回跳）",
    "來回跳" in pre)
 ck("找不到就說找不到，不要在同幾頁繞", "不要一直在同幾頁之間繞" in pre)
+ck("**優先點訂位系統，不要點部落格**",
+   "優先點訂位系統本身" in pre and "部落格、食記、新聞先跳過" in pre)
+ck("真的找不到訂位系統才看文章（而且看完就回報）",
+   "完全找不到訂位系統" in pre and "不要在文章裡繼續翻" in pre)
+ck("訂位工單也一樣", "優先點訂位系統本身" in
+   polls.task_with_result("訂位", "A", "去哪", 2))
+
+br0 = (ROOT / "browser.py").read_text()
+ck("**模型輸出退化不要直接判死**（再問一次）",
+   "self._blank" in br0 and "config.BROWSER_PARSE_RETRY" in br0)
+ck("問到了就把計數歸零", "self._blank = 0" in br0)
 ck("不准送出、不准填個資、不准真的訂",
    "不要送出任何表單" in pre and "不要填他的個人資料" in pre)
 ck("查不到就說查不到，不要猜", "不要自己亂猜" in pre)

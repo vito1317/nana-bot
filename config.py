@@ -1216,6 +1216,10 @@ BROWSER_STUCK_LIMIT: int = int(os.getenv("BROWSER_STUCK_LIMIT", "3"))
 #: 這種來回跳 —— 每一步畫面都真的變了，於是它可以跳到天荒地老。
 BROWSER_REVISIT_LIMIT: int = int(os.getenv("BROWSER_REVISIT_LIMIT", "3"))
 
+#: 連續幾次問不出能用的動作才放棄。模型偶爾會退化成重複字元、撐爆 token
+#: 上限，JSON 斷在半路 —— 那是這一次抽樣的問題，再問一次通常就好了。
+BROWSER_PARSE_RETRY: int = int(os.getenv("BROWSER_PARSE_RETRY", "3"))
+
 # 使用者沒給網址時的起點：直接用任務內容去搜。
 # 不設起點的話它會停在 about:blank —— 一個沒有任何元素的空白頁，
 # 模型只能憑空猜網址，很容易繞半天。用搜尋結果頁當起點它就有連結可以點。

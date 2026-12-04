@@ -371,6 +371,8 @@ class Session:
         # 畫面都真的變了，_stuck 每次都被清掉，於是它可以跳到天荒地老。
         # （實測：鼎泰豐首頁 ↔ /reservation/，訂位頁是 JS 擋的，一進去就被踢回首頁）
         self._seen: dict[str, int] = {}
+        # 連續幾次問不出能用的動作（模型輸出退化／JSON 斷掉）
+        self._blank = 0
         # 使用者按了「一律允許」→ 之後的送出不再一個一個問。
         # **只影響「要不要按下去」這件事**：缺資料還是會停下來問他（kind == "ask"），
         # 個資不能自己編、內網不能去這些紅線也都還在。
@@ -1104,11 +1106,21 @@ class Session:
                 except Exception:  # noqa: BLE001
                     pass
             if not act:
+                # 一次解析失敗就把整個任務判死太兇了。**模型偶爾會退化**
+                # ——輸出變成「除地地地地地…」那種重複，撐爆 token 上限，
+                # JSON 就斷在半路。那是這一次抽樣的問題，再問一次通常就好了。
+                # （實測：點進一篇很長的食記之後就會這樣）
+                self._blank += 1
+                if self._blank < config.BROWSER_PARSE_RETRY:
+                    logger.info("🖥️ 這一步沒給出能用的動作（第 %d 次），再問一次",
+                                self._blank)
+                    continue
                 return Result(status="error", url=self._page.url,
                               shot=await self._shot(), steps=self.steps,
                     plan=list(self.plan), plan_at=self.plan_at,
                               sensitive=self.sensitive, page_text=self.last_text,
                               summary="我看著這一頁但想不出下一步，先把畫面拍給你。")
+            self._blank = 0
 
             self._absorb_plan(act)
 
