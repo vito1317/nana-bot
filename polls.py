@@ -398,6 +398,7 @@ def read_seats(d: dict) -> tuple[int | None, str]:
     兩種講法都要認：
       • **絕對**「站兩位」「算三個」      → seats: 2 / 3
       • **相對**「帶一位朋友」「+1」      → plus: 1 → 等於 2 位
+      • **退出**「我不去了」              → seats: 0（票留著但不算人數）
     """
     raw_seats, raw_plus = d.get("seats"), d.get("plus")
     try:
@@ -409,8 +410,10 @@ def read_seats(d: dict) -> tuple[int | None, str]:
             return None, "沒聽出是幾位"
     except (TypeError, ValueError):
         return None, "沒聽出是幾位"
-    if n < 1:
-        return None, "至少要一位"
+    # 0 是合法的：「我不去了」—— 票留著但不算人數。
+    # 直接把票刪掉是做不到的（那是他自己的投票），所以用 0 位表達。
+    if n < 0:
+        return None, "不能是負的"
     if n > config.POLL_MAX_SEATS:
         return None, f"一個人最多算 {config.POLL_MAX_SEATS} 位"
     return n, ""

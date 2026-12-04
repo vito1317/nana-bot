@@ -100,6 +100,37 @@ ck("裡面有一個找不到 → 整筆退回（不要只設一半）",
    not plan1("DIGEST_SOURCE_CHANNELS", "大廳、亂打的").ok)
 
 
+print("  ── 用純文字講頻道名（不用真的打 # ）──")
+class Ch:
+    def __init__(self, n, i): self.name, self.id = n, i
+REAL = [Ch("💬︱閒聊", 1), Ch("📢︱公告", 2), Ch("🏠 大 廳", 3),
+        Ch("general-chat", 4), Ch("公告存檔", 5), Ch("ticket-工單", 6),
+        Ch("【重要】規則", 7), Ch("・ 心情樹洞 ・", 8), Ch("閒聊-2", 9)]
+def pick(q):
+    cid, err = s.pick(q, REAL, "#")
+    return (next((c.name for c in REAL if c.id == cid), None), err)
+
+ck("純文字就對得到（名字上有表情符號和分隔線）", pick("閒聊")[0] == "💬︱閒聊")
+ck("多打「頻道」兩個字也認", pick("閒聊頻道")[0] == "💬︱閒聊")
+ck("打 # 也認", pick("#閒聊")[0] == "💬︱閒聊")
+ck("名字中間有空格也對得到", pick("大廳")[0] == "🏠 大 廳")
+ck("【】裝飾洗得掉", pick("規則")[0] == "【重要】規則")
+ck("・ 分隔也洗得掉", pick("心情樹洞")[0] == "・ 心情樹洞 ・")
+ck("只講一部分也行", pick("樹洞")[0] == "・ 心情樹洞 ・")
+ck("英文不分大小寫", pick("GENERAL")[0] == "general-chat")
+ck("**完全一樣的優先**（「公告」不會被「公告存檔」搶走）",
+   pick("公告")[0] == "📢︱公告")
+ck("「閒聊」不會被「閒聊-2」弄成有歧義", pick("閒聊")[0] == "💬︱閒聊")
+ck("真的有歧義時**回去問，不要猜**",
+   pick("ticket")[0] is not None and pick("聊")[0] is None)
+ck("有歧義時把候選列出來", "哪一個" in pick("聊")[1])
+ck("頻道提及也認", pick("<#2>")[0] == "📢︱公告")
+ck("找不到就說找不到", pick("不存在的頻道")[0] is None)
+ck("空的不會炸", s.pick("", REAL, "#")[0] is None)
+ck("U+FE31 那個直式分隔線有洗掉（不是鍵盤上的｜）",
+   s.norm_label("📢︱公告") == "公告")
+
+
 print("  ── 身分組 ──")
 ck("名字對得到", plan1("REVIEW_ADD_ROLE_ID", "成員").value == 10)
 ck("找不到就不寫", not plan1("REVIEW_ADD_ROLE_ID", "路人").ok)

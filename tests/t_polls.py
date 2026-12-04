@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import config                      # noqa: E402
 import polls                       # noqa: E402
+import agent                       # noqa: E402
 
 tmp = Path(tempfile.mkdtemp())
 polls._DB_PATH = tmp / "polls.db"
@@ -66,7 +67,7 @@ ck("「帶一位朋友」= 2 位（原本那票換掉，不是另外加）",
    polls.read_seats({"plus": 1})[0] == 2)
 ck("「帶兩個」= 3 位", polls.read_seats({"plus": 2})[0] == 3)
 ck("**看不懂就不要猜**", polls.read_seats({"seats": "幾個"})[0] is None)
-ck("至少一位", polls.read_seats({"seats": 0})[0] is None)
+ck("0 位＝不去了（不是錯誤）", polls.read_seats({"seats": 0})[0] == 0)
 ck("有上限（聽岔成 50 位，餐廳就是 50 個空位）",
    polls.read_seats({"seats": 999})[0] is None)
 
@@ -183,6 +184,50 @@ t0 = run(polls.tally(FakePoll([FakeAnswer("A", []), FakeAnswer("B", [])])))
 ck("還沒有人投的時候不會炸", t0.nobody_voted and t0.winner_heads == 0)
 
 
+print("  ── 「我」是誰 ──")
+import re as _re, discord as _d                                   # noqa: E402
+_src = (ROOT / "main.py").read_text()
+_i = _src.index("#: 「我」「你」這種代名詞")
+_j = _src.index("async def _poll_voters")
+_ns = {"re": _re, "discord": _d, "moderation": __import__("moderation")}
+exec(_src[_i:_j], _ns)
+who_is = _ns["_who_is"]
+
+class M:
+    def __init__(self, i, n, bot=False):
+        self.id, self.display_name, self.name, self.bot = i, n, n, bot
+    def __eq__(self, o): return getattr(o, "id", None) == self.id
+me = M(1, "【窮鬼】vito.ipynb")
+other = M(2, "超偉大的黑暗魔女毛毛")
+class G:
+    members = [me, other]
+    def get_member(self, i): return next((m for m in self.members if m.id == i), None)
+
+ck("**「我」＝講這句話的人**", who_is(G(), "我", set(), author=me)[0] is me)
+ck("「本人」也是", who_is(G(), "本人", set(), author=me)[0] is me)
+ck("「我自己」也是", who_is(G(), "我自己", set(), author=me)[0] is me)
+ck("**「我」不會被拿去比對名單**（名字裡有「我」的人不會被誤中）",
+   who_is(G(), "我", set(), author=me)[0] is me)
+ck("「你」＝奈奈自己 → 擋掉（她不去吃飯）",
+   who_is(G(), "你", set(), author=me)[0] is None)
+ck("「他」沒有上下文時回去問",
+   who_is(G(), "他", set(), author=me)[0] is None)
+ck("「他」有回覆對象時就是那個人",
+   who_is(G(), "他", set(), author=me, replied=other)[0] is other)
+ck("「他」指到機器人時不算",
+   who_is(G(), "他", set(), author=me, replied=M(9, "bot", bot=True))[0] is None)
+ck("**「毛毛」對得到「超偉大的黑暗魔女毛毛」**",
+   who_is(G(), "毛毛", set(), author=me)[0] is other)
+ck("「vito」對得到「【窮鬼】vito.ipynb」",
+   who_is(G(), "vito", set(), author=me)[0] is me)
+ck("找不到的人會說找不到",
+   who_is(G(), "不存在的人", set(), author=me)[0] is None)
+
+main = (ROOT / "main.py").read_text()
+ck("呼叫時有把「講話的人」帶進去", "author=message.author" in main)
+ck("也會看被回覆的是誰", "replied=replied" in main)
+
+
 print("  ── 接上去了沒 ──")
 main = (ROOT / "main.py").read_text()
 ck("開之前有確認卡（投票貼出去就不能改）", "class PollConfirmView" in main)
@@ -208,6 +253,27 @@ ck("問得到目前人數", "async def handle_poll_status" in main)
 ck("問狀況時不會真的 tag 到人",
    "AllowedMentions.none()" in main[main.index("async def handle_poll_status"):])
 ck("投票剛結束也問得到", "only_live=False" in main)
+
+# ── 退出：「我不去了」＝ 0 位 ──
+ck("0 位是合法的（票留著但不算人數）", polls.read_seats({"seats": 0})[0] == 0)
+ck("負數還是擋掉", polls.read_seats({"seats": -1})[0] is None)
+ck("0 位顯示成「不算人數」", "不算人數" in main)
+ck("0 位不用再催他投票", 'row["seats"] > 0' in main)
+ck("模型知道「不去了」是 0 位", '"seats":0' in (ROOT / "config.py").read_text())
+
+# ── 閘門：動詞和數字中間會夾人名，而且「不去」要收尾 ──
+for t in ("算我兩位", "我不去了", "他去不了", "毛毛（會再帶一位朋友）", "毛毛(帶一位朋友)"):
+    ck(f"閘門收得到「{t}」", agent._looks_like_seats(t))
+for t in ("我不去買了", "我今天不去學校了", "他有三個小孩"):
+    ck(f"閘門不會誤收「{t}」", not agent._looks_like_seats(t))
+
+# ── 沒投票的時候不要插嘴 ──
+seats_fn = main[main.index("async def handle_poll_seats"):
+                main.index("async def handle_poll_status")]
+ck("**沒投票就讓給一般聊天**，不要回「找不到投票」",
+   "return False" in seats_fn and '"投票" not in' in seats_fn)
+ck("沒接手的時候不吃掉這則訊息",
+   "if await handle_poll_seats(" in main)
 
 print(f"\n（{sum(ok)}/{len(ok)}）")
 sys.exit(0 if all(ok) else 1)

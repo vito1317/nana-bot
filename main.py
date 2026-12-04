@@ -1271,9 +1271,9 @@ async def handle_direct_conversation(
         return
     if agent_result.poll_seats is not None:
         await progress.clear()
-        session.add_message("user", f"[{user_name}] 說：{content}")
-        await handle_poll_seats(message, agent_result.poll_seats)
-        return
+        if await handle_poll_seats(message, agent_result.poll_seats):
+            session.add_message("user", f"[{user_name}] 說：{content}")
+            return
     if agent_result.poll_end:
         await progress.clear()
         session.add_message("user", f"[{user_name}] 說：{content}")
@@ -6065,16 +6065,43 @@ async def _find_poll(channel, keyword: str = "*",
     return None
 
 
-def _who_is(guild, name: str, voters: set[int]):
-    """他講的「毛毛」是誰。
+#: 「我」「你」這種代名詞。拿去跟成員名單比對只會比到一堆無關的人
+#: （「我」會命中任何名字裡有「我」的人），所以要先攔下來自己解。
+_ME_WORDS = ("我", "我自己", "本人", "俺", "me", "myself", "自己")
+_YOU_WORDS = ("你", "妳", "奈奈", "nana", "你自己")
+_THEM_WORDS = ("他", "她", "他本人", "那個人", "樓上")
 
-    直接用舉發那套比對（`moderation.find_target`）—— 它已經在處理
-    「超偉大的黑暗魔女毛毛」「【窮鬼】vito.ipynb」這種**滿是裝飾的暱稱**，
-    沒道理為了投票再寫第二套：兩套比對一定會有結果不一樣的那天。
 
-    這裡多加一條投票專屬的消歧義：**比到好幾個人時，先選投過票的那個。**
+def _who_is(guild, name: str, voters: set[int], *,
+            author=None, replied=None):
+    """他講的「毛毛」「我」是誰。
+
+    三層：
+
+      1. **代名詞**自己解 —— 「我」就是講這句話的人。
+         這個一定要先擋下來：拿「我」去比對成員名單，會命中每一個
+         名字裡有「我」的人，然後把朋友算到不相干的人頭上。
+      2. 「你」= 奈奈自己 → 直接擋掉。她不會去吃飯，不佔位子。
+      3. 其他名字交給舉發那套比對（`moderation.find_target`）—— 它已經在處理
+         「超偉大的黑暗魔女毛毛」「【窮鬼】vito.ipynb」這種**滿是裝飾的暱稱**，
+         沒道理為了投票再寫第二套：兩套比對一定會有結果不一樣的那天。
+
+    最後多一條投票專屬的消歧義：**比到好幾個人時，先選投過票的那個。**
     會被調整席次的本來就是投票的人，這一條幾乎都對。
     """
+    probe = str(name or "").strip().strip("＠@ ").casefold()
+    if probe in _ME_WORDS:
+        if author is None:
+            return None, "我不確定「我」是指誰"
+        return author, ""
+    if probe in _YOU_WORDS:
+        return None, "我自己就不用算位子了啦 🌸"
+    if probe in _THEM_WORDS:
+        # 「他也要去」通常是在回覆某個人的訊息
+        if replied is not None and not getattr(replied, "bot", False):
+            return replied, ""
+        return None, "「他」是指誰呢？直接 @ 他或打名字就可以"
+
     guesses = moderation.find_target(guild, name, expand_similar=False)
     if not guesses:
         return None, f"找不到「{name}」"
@@ -6099,28 +6126,38 @@ async def _poll_voters(poll) -> dict[int, str]:
     return out
 
 
-async def handle_poll_seats(message: discord.Message, spec: dict) -> None:
+async def handle_poll_seats(message: discord.Message, spec: dict) -> bool:
     """「毛毛、vito、橋本都各帶一位」—— 調整誰代表幾個人。
 
     做法是**換掉**那一票的權重，不是另外加一票：
     毛毛原本算 1 位，設成 2 之後就是 2 位，不會變成 3 位。
     所以同一句話講兩次不會愈加愈多。
+
+    回 False 代表「這句不是在講投票」，交回一般聊天流程。
     """
     if message.guild is None:
-        await message.reply("投票在伺服器的頻道裡才有 🌸", mention_author=False)
-        return
+        return False
     poll_msg = await _find_poll(message.channel)
     if poll_msg is None:
+        # 「我不去了」這種話，沒投票的時候就只是普通聊天 —— 不要插嘴。
+        # 除非他自己講了「投票」，那才值得回一句找不到。
+        if "投票" not in (message.content or ""):
+            return False
         await message.reply(
             "這個頻道裡沒有進行中的投票耶 🥲\n"
             "-# 要先有投票，才有「誰代表幾位」這回事。", mention_author=False)
-        return
+        return True
 
     opener = polls.opener_of(poll_msg)
     voters = await _poll_voters(poll_msg.poll)
     done, missing, pending = [], [], []
+    replied = None
+    ref = message.reference
+    if ref is not None and getattr(ref, "resolved", None) is not None:
+        replied = getattr(ref.resolved, "author", None)
     for row in spec.get("people", []):
-        member, err = _who_is(message.guild, row["who"], set(voters))
+        member, err = _who_is(message.guild, row["who"], set(voters),
+                              author=message.author, replied=replied)
         if member is None:
             missing.append(err)
             continue
@@ -6133,14 +6170,15 @@ async def handle_poll_seats(message: discord.Message, spec: dict) -> None:
         polls.set_seats(poll_msg.id, member.id, row["seats"],
                         by=message.author.id)
         done.append((member, row["seats"], member.id in voters))
-        if member.id not in voters:
+        # 0 位＝他說不去了，那「還沒投」就不用提醒了
+        if member.id not in voters and row["seats"] > 0:
             pending.append(member.display_name)
 
     if not done:
         await message.reply(
             "這個我沒辦法調 🥲\n" + "\n".join(f"・{m}" for m in missing[:5]),
             mention_author=False)
-        return
+        return True
 
     # 設了席次就把這場投票納入追蹤，收盤時才會公布人數
     if polls.tracked(poll_msg.id) is None:
@@ -6153,8 +6191,9 @@ async def handle_poll_seats(message: discord.Message, spec: dict) -> None:
 
     seats = polls.seats_for(poll_msg.id)
     head = sum(seats.get(v, 1) for v in voters) or 0
-    lines = [f"・**{m.display_name}** → {n} 位"
-             + ("" if voted else "（他還沒投，投了才算）")
+    lines = [f"・**{m.display_name}** → "
+             + ("不算人數" if n == 0 else f"{n} 位")
+             + ("" if voted or n == 0 else "（他還沒投，投了才算）")
              for m, n, voted in done]
     extra = ""
     if missing:
@@ -6171,6 +6210,7 @@ async def handle_poll_seats(message: discord.Message, spec: dict) -> None:
     logger.info("🪑 %s 調整投票 #%d 的席次：%s", message.author.display_name,
                 poll_msg.id,
                 "、".join(f"{m.display_name}={n}" for m, n, _ in done))
+    return True
 
 
 async def handle_poll_status(message: discord.Message, keyword: str) -> None:
@@ -6399,41 +6439,20 @@ class _GuildLookup(settings_nl.Lookup):
 
     模型只會回一個名字（它被明確要求不要自己編 ID）。對應不上就讓它失敗 ——
     猜一個名字很像的頻道，結果是把警告往錯的地方送。
+
+    比對本身在 `settings_nl.pick()`（那裡測得到），這裡只負責提供
+    「這個伺服器有哪些頻道／身分組」。
     """
 
     def __init__(self, guild: discord.Guild) -> None:
         self.guild = guild
 
-    @staticmethod
-    def _pick(raw: str, items: list, mention: str) -> tuple[int | None, str]:
-        want = str(raw).strip().lstrip("#@").strip()
-        m = re.fullmatch(rf"<{mention}(\d+)>", str(raw).strip())
-        if m is None and want.isdigit():
-            m = re.fullmatch(r"(\d+)", want)
-        if m:
-            wanted = int(m.group(1))
-            hit = next((i for i in items if i.id == wanted), None)
-            return (hit.id, "") if hit else (None, "那個不在這個伺服器裡")
-        low = want.casefold()
-        if not low:
-            return None, "沒說是哪一個"
-        exact = [i for i in items if i.name.casefold() == low]
-        if len(exact) == 1:
-            return exact[0].id, ""
-        near = [i for i in items if low in i.name.casefold()]
-        if len(near) == 1:
-            return near[0].id, ""
-        if len(near) > 1:
-            return None, "有好幾個對得上：" + "、".join(i.name for i in near[:5])
-        return None, f"找不到「{want}」"
-
     def channel(self, raw: str) -> tuple[int | None, str]:
-        pool = [c for c in self.guild.text_channels]
-        return self._pick(raw, pool, "#")
+        return settings_nl.pick(raw, list(self.guild.text_channels), "#")
 
     def role(self, raw: str) -> tuple[int | None, str]:
         pool = [r for r in self.guild.roles if not r.is_default()]
-        return self._pick(raw, pool, "@&")
+        return settings_nl.pick(raw, pool, "@&")
 
 
 def _changes_embed(changes: list, author: discord.abc.User) -> discord.Embed:

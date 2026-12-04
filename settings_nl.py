@@ -302,6 +302,69 @@ def read_intent(raw: str | None) -> Intent:
 
 # ── 把值轉成真的能寫進去的東西 ──────────────────────────
 
+#: 頻道／身分組名字上的裝飾。`💬︱閒聊`、`【重要】規則`、`・ 心情樹洞 ・`
+#: 這種才是常態，乾乾淨淨叫「閒聊」的反而少。
+#:
+#: 分隔線那一格要特別小心：`📢︱公告` 裡的「︱」是 U+FE31（直式破折號），
+#: 不是鍵盤上的「｜」U+FF5C。漏掉它的話洗出來是「︱公告」，跟「公告」對不上，
+#: 然後「公告」就會跟「公告存檔」一起被當成有歧義，白問他一次。
+_NOISE = re.compile(
+    r"[【】\[\]（）()<>《》〈〉「」『』｜|¦‖·・．.:：，,、。!！?？~～"
+    r"\-–—_=＝+*※#＃♡♥☆★◆●○▌▎\s]+"
+    r"|[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u2190-\u21FF"
+    r"\uFE10-\uFE6F\u3000-\u303F]")
+
+#: 他講的時候常常會多帶一個量詞：「閒聊頻道」「公告區」
+_SUFFIX = re.compile(r"(頻道|群組|聊天室|的頻道|那個頻道|區|channel|room)$")
+
+
+def norm_label(text: str) -> str:
+    """洗成好比對的樣子。`💬︱閒聊` → `閒聊`、`閒聊頻道` → `閒聊`。"""
+    s = _NOISE.sub("", str(text or "")).casefold()
+    return _SUFFIX.sub("", s).strip()
+
+
+def pick(raw: str, items: list, mention: str) -> tuple[int | None, str]:
+    """他講的那個名字是哪一個頻道／身分組。→ (id, 錯誤訊息)
+
+    **純文字講就可以**（「開在閒聊」「貼到公告」），不用真的去打 `#`。
+    名字上的裝飾會先洗掉再比，所以「閒聊」對得到 `💬︱閒聊`。
+
+    由嚴到鬆試四輪，前面中了就不往下走 —— 一旦進到模糊比對，
+    「公告」會同時命中「公告」和「公告存檔」，那時候只能回去問他。
+    **寧可問一句，也不要猜一個名字很像的頻道**：猜錯的結果是
+    把投票開在錯的地方，或把警告往錯的地方送。
+    """
+    want = str(raw).strip().lstrip("#@").strip()
+    m = re.fullmatch(rf"<{mention}(\d+)>", str(raw).strip())
+    if m is None and want.isdigit():
+        m = re.fullmatch(r"(\d+)", want)
+    if m:
+        wanted = int(m.group(1))
+        hit = next((i for i in items if i.id == wanted), None)
+        return (hit.id, "") if hit else (None, "那個不在這個伺服器裡")
+    if not want:
+        return None, "沒說是哪一個"
+
+    low, norm = want.casefold(), norm_label(want)
+    if not norm:
+        return None, "沒說是哪一個"
+
+    for pred in (
+        lambda i: i.name.casefold() == low,                     # 完全一樣
+        lambda i: norm_label(i.name) == norm,                   # 洗掉裝飾後一樣
+        lambda i: norm in norm_label(i.name),                   # 他打的是一部分
+        lambda i: norm_label(i.name) and norm_label(i.name) in norm,  # 他多打了字
+    ):
+        near = [i for i in items if pred(i)]
+        if len(near) == 1:
+            return near[0].id, ""
+        if len(near) > 1:
+            return None, ("有好幾個對得上：「" + "」「".join(i.name for i in near[:5])
+                          + "」，你說的是哪一個？")
+    return None, f"找不到「{want}」"
+
+
 class Lookup:
     """把名字對回這個伺服器裡真正的頻道／身分組。
 
