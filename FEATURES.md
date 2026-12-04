@@ -509,7 +509,7 @@ Discord 的投票**貼出去就不能改**（只能結束或刪掉）。題目�
 ## 十三、測試
 
 ```bash
-bash tests/run.sh        # pyflakes + 全部測試，837 條斷言
+bash tests/run.sh        # pyflakes + 全部測試，840 條斷言
 ```
 
 先跑 pyflakes 再跑測試：用錯模組別名、同名類別互相覆蓋這種錯，

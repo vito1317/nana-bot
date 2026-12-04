@@ -6000,7 +6000,8 @@ class PollConfirmView(discord.ui.View):
             ends = datetime.now() + timedelta(hours=sp.hours)
             polls.remember(sent.id, self.channel.id, self.channel.guild.id,
                            self.opener_id, sp.question, sp.after, ends)
-            extra = (f"\n🤖 投完之後我會接著去「{sp.after}」，"
+            # 給人看的一律走 preview() —— 直接貼原文會把 {結果} 露出來
+            extra = (f"\n🤖 投完之後我會接著去「{polls.preview(sp.after)}」，"
                      f"到時候私訊你。")
         await interaction.response.edit_message(
             content=f"🗳️ 開好了 → {sent.jump_url}{extra}", embed=None, view=self)

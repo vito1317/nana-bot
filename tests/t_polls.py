@@ -263,6 +263,11 @@ ck("英文店名的空格要留著",
    == "去 Din Tai Fung 的官網訂位")
 ck("沒寫佔位符就補在後面，不硬塞進句子",
    "投票結果是" in polls.fill("幫我訂位", "鼎泰豐"))
+ck("**給人看的地方不准露出 {結果}**（開好了那則漏過一次）",
+   "「{sp.after}」" not in main)
+ck("開投票的確認訊息走 preview()",
+   "polls.preview(sp.after)" in main)
+ck("結算的私訊填的是真的店名", "polls.fill(task, winner)" in main)
 
 # ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
 wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)
