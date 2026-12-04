@@ -318,6 +318,7 @@ ck("**模型輸出退化不要直接判死**（再問一次）",
 ck("問到了就把計數歸零", "self._blank = 0" in br0)
 
 import browser                   # noqa: E402
+cfg0 = (ROOT / "config.py").read_text()
 ck("**退化成重複字的網址直接回絕**",
    bool(browser._junk_url("https://www.google.com/search?q="
                           + "%E5%9C%B0" * 9)))
@@ -351,6 +352,20 @@ ck("DDG 的跳轉連結要解開才看得到真網域",
    "uddg" in br0 and "unquote" in br0)
 ck("**把該點哪一個寫進頁面文字最前面**（標籤還不夠）",
    "要訂位／報名的話**先點那個**" in br0)
+print("  ── 人機驗證：交回給使用者，不要自己繞 ──")
+ck("**偵測得到**（滑動、拼圖、我不是機器人）",
+   bool(browser._verify_hint("請完成驗證", []))
+   and bool(browser._verify_hint("", [{"label": "我不是機器人"}])))
+ck("recaptcha / turnstile / geetest 也算",
+   all(browser._verify_hint(m, []) for m in
+       ("recaptcha", "cf-turnstile", "geetest")))
+ck("一般頁面不要誤判", browser._verify_hint("今日訂位已滿", [{"label": "選日期"}]) == "")
+ck("**叫它停下來問使用者，不要自己過**",
+   "不要自己想辦法過" in browser._verify_hint("captcha", []))
+ck("模型的動作說明裡也寫死了這條",
+   "不要自己想辦法滑過去" in cfg0 and "不要去點那個勾" in cfg0)
+ck("走的是既有的 ask（截圖會一起傳給他）", "用 ask 停下來問他" in br0)
+
 print("  ── 按著不放 ──")
 ck("**有 hold 這個動作**（「按住 3 秒確認」那種按鈕）",
    'kind == "hold"' in br0)
@@ -359,7 +374,6 @@ ck("是真的 mouse down → 等 → up，不是連點",
 ck("**出錯也要把滑鼠放開**（不然整頁卡在按著的狀態）",
    br0.count("mouse.up()") >= 2)
 ck("按住有上限", "BROWSER_HOLD_MAX_SEC" in br0)
-cfg0 = (ROOT / "config.py").read_text()
 ck("模型知道有這個動作", '"click|hold|type' in cfg0)
 ck("也知道什麼時候該用", "一般的按鈕用 click 就好" in cfg0)
 ck("按完也要驗落地網域", br0.count("按完之後跑到不該去的地方") == 1)

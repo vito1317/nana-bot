@@ -247,6 +247,33 @@ def _tag_results(elements: list[dict], url: str) -> list[int]:
     return [i for i in hits if i >= 0]
 
 
+#: 人機驗證的痕跡。**不去繞它** —— 看到就停下來把畫面交給使用者
+_VERIFY_MARKS = (
+    "recaptcha", "hcaptcha", "turnstile", "cf-challenge", "cloudflare",
+    "geetest", "slider-verify", "nc_iconfont", "captcha",
+    "滑動驗證", "拖動滑塊", "拖曳滑塊", "向右滑動", "按住滑塊",
+    "我不是機器人", "請完成驗證", "安全驗證", "人機驗證",
+)
+
+
+def _verify_hint(text: str, elements: list[dict]) -> str:
+    """畫面上有沒有人機驗證。有的話回一句提示，要它停下來問使用者。
+
+    **這裡刻意不做「自動通過」。** 那些東西就是用來擋自動化的，
+    繞過去等於替使用者在別人的系統上冒充成人類。
+    能做的是把畫面交回給他 —— 他看得到截圖，他滑一下就過了，
+    然後任務從那裡接著跑（跟圖形驗證碼現在的做法一樣）。
+    """
+    hay = (text or "").lower()
+    for el in elements[:80]:
+        hay += " " + str(el.get("label", "")).lower()
+    if any(m.lower() in hay for m in _VERIFY_MARKS):
+        return ("⚠️ 這一頁看起來有**人機驗證**（滑動、拼圖、我不是機器人）。"
+                "**不要自己想辦法過**，用 ask 停下來問他，"
+                "截圖會一起傳給他，他自己滑完再跟你說一聲，你再接著做。\n\n")
+    return ""
+
+
 def _junk_url(url: str) -> str:
     """擋掉「一看就不是真網址」的 goto。回空字串代表可以去。
 
@@ -673,6 +700,7 @@ class Session:
         # **標籤還不夠。** 部落格的標題往往比訂位系統更像答案
         # （「鼎泰豐可以訂位嗎？完整攻略」），模型就是會去點那個。
         # 所以把「該點哪一個」直接寫在頁面文字最前面 —— 它漏不掉。
+        text = _verify_hint(text, elements) + text
         if booking:
             text = ("⚠️ 這一頁的搜尋結果裡有**可以線上訂的系統**："
                     + "、".join(f"第 {i} 項" for i in booking[:3])
