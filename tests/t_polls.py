@@ -271,6 +271,32 @@ ck("開投票的確認訊息走 preview()",
    "polls.preview(sp.after)" in main)
 ck("結算的私訊填的是真的店名", "polls.fill(task, winner)" in main)
 
+# ── 開投票那一刻就報的名單，不要丟掉 ──
+sp2 = polls.read_spec({
+    "question": "12/19 去鼎泰豐？", "options": ["我要去", "不了"],
+    "after": "去鼎泰豐的官網訂位",
+    "people": [{"who": "橋本", "seats": 1}, {"who": "我", "seats": 1},
+               {"who": "毛毛", "plus": 1}]})
+ck("**開的時候報的名單收得到**", len(sp2.people) == 3)
+ck("括號裡的「再帶一位」算在他頭上",
+   sp2.people[2] == {"who": "毛毛", "seats": 2})
+ck("「我」原樣留著給程式解", sp2.people[1]["who"] == "我")
+ck("沒報名單就是空的",
+   polls.read_spec({"question": "a?", "options": ["x", "y"]}).people == [])
+ck("名單有上限", len(polls.read_spec(
+    {"question": "a?", "options": ["x", "y"],
+     "people": [{"who": f"p{i}", "seats": 1}
+                for i in range(config.POLL_MAX_SEAT_ROWS + 5)]}).people)
+   <= config.POLL_MAX_SEAT_ROWS)
+ck("**預覽卡上要看得到人數**", "先記下來的人數" in main)
+ck("對不到的人要講，不要默默少算", "這幾個我對不到人" in main)
+go_body = main[main.index("🗳️ 開下去"):main.index("label=\"算了\"")]
+ck("名字在出預覽卡時就對好（按下去那一刻不再比對一次）",
+   "_who_is" not in go_body and "seats, unknown = [], []" in main)
+ck("有名單就算沒後續任務也要追蹤", "if sp.after or seat_lines:" in main)
+ck("模型知道開投票可以帶 people", "people 也要一起帶" in
+   (ROOT / "config.py").read_text())
+
 # ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
 wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)
 ck("**工單第一步是先查有沒有位**", "先查有沒有位子" in wo)

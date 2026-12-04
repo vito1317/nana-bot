@@ -260,6 +260,9 @@ class Spec:
     multi: bool = False
     channel: str = ""        # 他講的頻道名字（還沒對應成 id）
     after: str = ""          # 投完之後要接著做的事（空的就是沒有）
+    #: 開投票那一刻就講好的席次：[{"who": "毛毛", "seats": 2}, ...]
+    #: 名字還沒對應成 member（那要 guild，這個模組連 discord 都沒 import）
+    people: list[dict] = field(default_factory=list)
     error: str = ""
 
     @property
@@ -301,6 +304,16 @@ def read_spec(d: dict) -> Spec:
         sp.error = "選項至少要兩個"
         return sp
     sp.options = seen
+
+    # 「目前的人有橋本、我、毛毛（會再帶一位朋友）」—— 開的時候就講好了，
+    # 不要丟掉讓他投完再講一次
+    for row in (d.get("people") or [])[:config.POLL_MAX_SEAT_ROWS]:
+        if not isinstance(row, dict):
+            continue
+        who = clean(row.get("who"), 60)
+        n, _why = read_seats(row)
+        if who and n is not None:
+            sp.people.append({"who": who, "seats": n})
 
     try:
         hours = int(float(d.get("hours") or config.POLL_DEFAULT_HOURS))

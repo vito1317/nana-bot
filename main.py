@@ -5906,7 +5906,7 @@ async def guilds_leave(ctx: discord.ApplicationContext, guild_id: str):
 # ═══════════════════════════════════════════════════════
 
 
-def _poll_preview(sp: polls.Spec, channel, opener) -> discord.Embed:
+def _poll_preview(sp: polls.Spec, channel, opener, seats=None) -> discord.Embed:
     embed = discord.Embed(
         title="🗳️ 這樣開可以嗎？",
         description=f"**{sp.question}**",
@@ -5927,6 +5927,14 @@ def _poll_preview(sp: polls.Spec, channel, opener) -> discord.Embed:
                    f"-# 需要你的個人資料時我**私訊**問你，"
                    f"**送出前也一定會先問過你**才按下去。"),
             inline=False)
+    if seats:
+        embed.add_field(
+            name=f"🪑 先記下來的人數（{sum(n for _, n in seats)} 位）",
+            value="\n".join(
+                f"・**{m.display_name}** → "
+                + ("不算人數" if n == 0 else f"{n} 位") for m, n in seats)
+            + "\n-# 他們**投了才算**。少了誰、算錯了，投票開了之後再跟我說就好。",
+            inline=False)
     embed.set_footer(text=f"{opener.display_name} 要開的｜"
                           f"貼出去之後就不能改內容了，所以先給你看一眼")
     return embed
@@ -5940,11 +5948,14 @@ class PollConfirmView(discord.ui.View):
     一個按鍵的成本，比刪掉重開低得多。
     """
 
-    def __init__(self, sp: polls.Spec, channel, opener_id: int) -> None:
+    def __init__(self, sp: polls.Spec, channel, opener_id: int,
+                 seats: list | None = None) -> None:
         super().__init__(timeout=config.POLL_CONFIRM_TTL)
         self.sp = sp
         self.channel = channel
         self.opener_id = opener_id
+        #: 開的時候就講好的席次，已經對應成 member：[(member, 幾位), ...]
+        self.seats = seats or []
         self.msg: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -5995,14 +6006,26 @@ class PollConfirmView(discord.ui.View):
                     polls.duration_text(sp.hours),
                     f" │ 後續：{sp.after[:40]}" if sp.after else "")
 
+        # 開的時候就講好的席次（「目前的人有橋本、我、毛毛（會再帶一位朋友）」）
+        # —— 不要丟掉害他投完還要再講一次。名字在出預覽卡時就對好了。
+        seat_lines: list[str] = []
+        for member, n in self.seats:
+            polls.set_seats(sent.id, member.id, n, self.opener_id)
+            seat_lines.append(f"**{member.display_name}** "
+                              + ("不算人數" if n == 0 else f"{n} 位"))
+
         extra = ""
-        if sp.after:
+        if sp.after or seat_lines:
             ends = datetime.now() + timedelta(hours=sp.hours)
             polls.remember(sent.id, self.channel.id, self.channel.guild.id,
                            self.opener_id, sp.question, sp.after, ends)
+        if sp.after:
             # 給人看的一律走 preview() —— 直接貼原文會把 {結果} 露出來
             extra = (f"\n🤖 投完之後我會接著去「{polls.preview(sp.after)}」，"
                      f"到時候私訊你。")
+        if seat_lines:
+            extra += ("\n🪑 " + "、".join(seat_lines)
+                      + "\n-# 他們投了才算進人數。")
         await interaction.response.edit_message(
             content=f"🗳️ 開好了 → {sent.jump_url}{extra}", embed=None, view=self)
 
@@ -6041,9 +6064,22 @@ async def handle_poll_request(message: discord.Message, spec: dict) -> None:
         await message.reply(f"{allowed.why} 🥲", mention_author=False)
         return
 
-    view = PollConfirmView(sp, target, message.author.id)
+    # 名字在這裡就對好 —— 對不到的要在預覽卡上講，不要等投完才發現少算人
+    seats, unknown = [], []
+    for row in sp.people:
+        member, _why = _who_is(message.guild, row["who"], set(),
+                               author=message.author)
+        if member is None:
+            unknown.append(row["who"])
+            continue
+        seats.append((member, row["seats"]))
+
+    view = PollConfirmView(sp, target, message.author.id, seats)
+    note = ("\n-# 🪑 這幾個我對不到人：" + "、".join(unknown[:4])
+            + "——投票開了之後 @ 他們跟我講一聲就好。") if unknown else None
     view.msg = await message.reply(
-        embed=_poll_preview(sp, target, message.author), view=view,
+        content=note,
+        embed=_poll_preview(sp, target, message.author, seats), view=view,
         mention_author=False)
 
 
