@@ -316,6 +316,19 @@ br0 = (ROOT / "browser.py").read_text()
 ck("**模型輸出退化不要直接判死**（再問一次）",
    "self._blank" in br0 and "config.BROWSER_PARSE_RETRY" in br0)
 ck("問到了就把計數歸零", "self._blank = 0" in br0)
+
+import browser                   # noqa: E402
+ck("**退化成重複字的網址直接回絕**",
+   bool(browser._junk_url("https://www.google.com/search?q="
+                          + "%E5%9C%B0" * 9)))
+ck("不准自己跑去 Google 重搜（會被擋，而且一開始就搜過了）",
+   bool(browser._junk_url("https://www.google.com/search?q=abc")))
+ck("Bing、Yahoo 一樣", bool(browser._junk_url(
+    "https://www.bing.com/search?q=abc")))
+ck("正常網址放行", browser._junk_url("https://inline.app/booking/x") == "")
+ck("我們自己的 DDG 搜尋要放行",
+   browser._junk_url("https://html.duckduckgo.com/html/?q=a") == "")
+ck("回絕的時候要告訴它改怎麼做", "回上一頁用搜尋結果裡的連結" in br0)
 ck("不准送出、不准填個資、不准真的訂",
    "不要送出任何表單" in pre and "不要填他的個人資料" in pre)
 ck("查不到就說查不到，不要猜", "不要自己亂猜" in pre)

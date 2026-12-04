@@ -185,6 +185,34 @@ def search_query(task: str, given: str = "") -> str:
     return q[:100] or (task or "")[:60]
 
 
+#: 同一個字連著出現這麼多次 = 模型輸出退化了，不是真的網址
+_REPEAT = re.compile(r"(.)\1{6,}")
+#: 自己去搜尋引擎重搜。瀏覽器一開始就幫它搜過了，而且 Google 會擋機器人
+_SEARCH_PAGE = re.compile(
+    r"^https?://(www\.)?(google|bing|yahoo|baidu)\.[a-z.]+/search", re.I)
+
+
+def _junk_url(url: str) -> str:
+    """擋掉「一看就不是真網址」的 goto。回空字串代表可以去。
+
+    模型偶爾會退化 —— 輸出變成同一個字重複幾十次，然後把那串東西包成
+    一個 Google 搜尋網址。實測：
+        https://www.google.com/search?q=除地夞除地地地地地地地地地…
+    那一步一定是白走的，而且走完畫面更亂、下一步更容易再退化一次。
+    與其讓它去撞，不如當場回絕並告訴它「這個網址是壞的」。
+    """
+    from urllib.parse import unquote
+    plain = unquote(url)
+    if _REPEAT.search(plain):
+        return ("這個網址裡有一長串重複的字，看起來是打壞的，我沒有去。"
+                "重講一個正確的網址，或改用畫面上的連結。")
+    if _SEARCH_PAGE.match(url):
+        return ("不要自己去 Google／Bing 重搜 —— 那些站會擋機器人，"
+                "而且我一開始就幫你搜過了。"
+                "回上一頁用搜尋結果裡的連結，或直接去你要的網站。")
+    return ""
+
+
 def _sig(url: str, title: str, text: str, n_elements: int) -> str:
     """畫面內容指紋 —— 判斷「剛剛那個動作有沒有讓畫面真的改變」。
 
@@ -782,6 +810,9 @@ class Session:
     async def _goto(self, url: str) -> tuple[bool, str]:
         if not url.lower().startswith(("http://", "https://")):
             url = "https://" + url
+        bad = _junk_url(url)
+        if bad:
+            return False, bad
         ok, why = _domain_ok(url)
         if not ok:
             return False, why
