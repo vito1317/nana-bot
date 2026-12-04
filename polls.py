@@ -574,7 +574,10 @@ def fill(task: str, winner: str) -> str:
     """
     task = task or ""
     if has_placeholder(task):
-        return PLACEHOLDER.sub(lambda _: winner, task)
+        out = PLACEHOLDER.sub(lambda _: winner, task)
+        # 模型常常自己補空格（「去 {結果} 的官網」）—— 中文夾空格讀起來卡，
+        # 兩邊都是中文字才收掉，英文店名的空格要留著
+        return re.sub(r"(?<=[\u4e00-\u9fff]) +(?=[\u4e00-\u9fff])", "", out)
     return f"{task}（投票結果是「{winner}」）"
 
 

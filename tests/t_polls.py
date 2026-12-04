@@ -51,7 +51,7 @@ ck("看不懂的時數退回預設", spec(hours="很久").hours == config.POLL_D
 
 
 print("  ── 後續任務的佔位符 ──")
-ck("{結果} 原地替換", polls.fill("去 {結果} 訂位", "鼎泰豐") == "去 鼎泰豐 訂位")
+ck("{結果} 原地替換", polls.fill("去 {結果} 訂位", "鼎泰豐") == "去鼎泰豐訂位")
 ck("【選項】也認", polls.fill("去【選項】訂位", "鼎泰豐") == "去鼎泰豐訂位")
 ck("{winner} 也認", "鼎泰豐" in polls.fill("book {winner}", "鼎泰豐"))
 ck("**沒寫佔位符就補在後面**，不要硬塞進句子",
@@ -130,7 +130,7 @@ ck("沒人投時文字講得清楚", "沒有人投票" in tl.text())
 
 print("  ── 工單寫清楚了沒 ──")
 order = polls.task_with_result("去 {結果} 訂位", "鼎泰豐", "週六去哪？", heads=6)
-ck("佔位符填好了", "去 鼎泰豐 訂位" in order)
+ck("佔位符填好了", "去鼎泰豐訂位" in order)
 ck("**人數寫進去了**（不寫模型會自己猜一個）", "6" in order)
 ck("**先查有沒有位**", "先查有沒有位子" in order)
 ck("沒位不要硬訂", "不要硬訂" in order and "不要自己改日期" in order)
@@ -253,6 +253,26 @@ ck("問得到目前人數", "async def handle_poll_status" in main)
 ck("問狀況時不會真的 tag 到人",
    "AllowedMentions.none()" in main[main.index("async def handle_poll_status"):])
 ck("投票剛結束也問得到", "only_live=False" in main)
+
+# ── 佔位符：模型愛補空格，中文不該被撐開 ──
+ck("{結果} 換成店名", polls.fill("去{結果}的官網訂位", "鼎泰豐") == "去鼎泰豐的官網訂位")
+ck("模型補的空格要收掉",
+   polls.fill("去 {結果} 的官網訂位", "鼎泰豐") == "去鼎泰豐的官網訂位")
+ck("英文店名的空格要留著",
+   polls.fill("去 {結果} 的官網訂位", "Din Tai Fung")
+   == "去 Din Tai Fung 的官網訂位")
+ck("沒寫佔位符就補在後面，不硬塞進句子",
+   "投票結果是" in polls.fill("幫我訂位", "鼎泰豐"))
+
+# ── 工單：查位子、問本人、送出前確認，一條都不能少 ──
+wo = polls.task_with_result("去{結果}的官網訂位", "鼎泰豐", "週六吃哪間？", 7)
+ck("**工單第一步是先查有沒有位**", "先查有沒有位子" in wo)
+ck("人數要寫進工單（不然模型自己猜）", "7 位" in wo)
+ck("**個資問本人、不自己編**", "問他本人" in wo and "不要自己編" in wo)
+ck("送出前一定要本人按", "送出之前一定要先問過他" in wo)
+ck("沒位不硬訂、不自己改日期人數",
+   "不要硬訂" in wo and "不要自己改日期" in wo)
+ck("不管成不成功都回報", "都要跟他講結果" in wo)
 
 # ── 退出：「我不去了」＝ 0 位 ──
 ck("0 位是合法的（票留著但不算人數）", polls.read_seats({"seats": 0})[0] == 0)
