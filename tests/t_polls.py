@@ -329,6 +329,31 @@ ck("正常網址放行", browser._junk_url("https://inline.app/booking/x") == ""
 ck("我們自己的 DDG 搜尋要放行",
    browser._junk_url("https://html.duckduckgo.com/html/?q=a") == "")
 ck("回絕的時候要告訴它改怎麼做", "回上一頁用搜尋結果裡的連結" in br0)
+
+print("  ── 搜尋結果要先標好是什麼 ──")
+ck("元素有帶 href（不然程式分不出網域）", '"href"' in br0 or "href:" in br0)
+els = [{"i": 0, "label": "鼎泰豐可以訂位嗎？完整攻略",
+        "href": "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpicnicstory.tw%2Fx"},
+       {"i": 1, "label": "線上訂位",
+        "href": "https://duckduckgo.com/l/?uddg=https%3A%2F%2Finline.app%2Fb%2Fx"},
+       {"i": 2, "label": "官方網站", "href": "https://www.dintaifung.com.tw/"}]
+hit = browser._tag_results(els, "https://html.duckduckgo.com/html/?q=x")
+ck("**訂位系統標出來**", els[1]["label"].startswith("〔可以線上訂的系統〕"))
+ck("**部落格標出來**", "不是訂位頁" in els[0]["label"])
+ck("其他的標網域（讓它自己判斷）", els[2]["label"].startswith("〔www.dintaifung"))
+ck("清單外的部落格至少看得到網域（標不出來也不要騙它）",
+   browser._tag_results(
+       [{"i": 0, "label": "食記", "href": "https://不認得.example/x"}],
+       "https://html.duckduckgo.com/html/?q=x") == []
+   )
+ck("回報訂位系統在第幾項", hit == [1])
+ck("DDG 的跳轉連結要解開才看得到真網域",
+   "uddg" in br0 and "unquote" in br0)
+ck("**把該點哪一個寫進頁面文字最前面**（標籤還不夠）",
+   "要訂位／報名的話**先點那個**" in br0)
+ck("只在搜尋結果頁做（別的頁標了只是雜訊）",
+   browser._tag_results([{"i": 0, "label": "x", "href": "https://a.com/"}],
+                        "https://a.com/") == [])
 ck("不准送出、不准填個資、不准真的訂",
    "不要送出任何表單" in pre and "不要填他的個人資料" in pre)
 ck("查不到就說查不到，不要猜", "不要自己亂猜" in pre)

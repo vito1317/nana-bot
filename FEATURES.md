@@ -573,7 +573,7 @@ py-cord 沒有「投票結束」這個事件可以聽，所以只能每 3 分鐘
 ## 十三、測試
 
 ```bash
-bash tests/run.sh        # pyflakes + 全部測試，907 條斷言
+bash tests/run.sh        # pyflakes + 全部測試，916 條斷言
 ```
 
 先跑 pyflakes 再跑測試：用錯模組別名、同名類別互相覆蓋這種錯，

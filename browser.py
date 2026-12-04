@@ -85,6 +85,7 @@ _COLLECT_JS = """
       tag: el.tagName.toLowerCase(),
       type: (el.getAttribute('type') || '').toLowerCase(),
       label: String(label).replace(/\\s+/g, ' ').trim().slice(0, 70),
+      href: (el.tagName === 'A' ? (el.href || '') : '').slice(0, 300),
       value: String(el.value ?? '').replace(/\\s+/g, ' ').trim().slice(0, 40),
       placeholder: (el.getAttribute('placeholder') || '').slice(0, 40),
       checked: !!el.checked,
@@ -190,6 +191,59 @@ _REPEAT = re.compile(r"(.)\1{6,}")
 #: 自己去搜尋引擎重搜。瀏覽器一開始就幫它搜過了，而且 Google 會擋機器人
 _SEARCH_PAGE = re.compile(
     r"^https?://(www\.)?(google|bing|yahoo|baidu)\.[a-z.]+/search", re.I)
+
+
+#: 真的可以線上訂／報名的系統。搜尋結果裡看到這些就是要點的
+_BOOKING_HOSTS = (
+    "inline.app", "inline.com.tw", "eztable", "funnow", "opentable",
+    "tablecheck", "chope", "resdiary", "sevenrooms", "accupass",
+    "kktix", "klook", "kkday", "surveycake", "booking.com", "agoda",
+    "tixcraft", "ibon", "famiport", "reserve", "reservation", "booking",
+)
+#: 文章、新聞、論壇。**不是訂位頁**，而且常常是一兩年前寫的
+_ARTICLE_HOSTS = (
+    "pixnet", "blogspot", "wordpress", "medium.com", "vocus.cc", "matters",
+    "walkerland", "ifoodie", "dcard", "ptt.cc", "mobile01", "xuite",
+    "styletc", "storm.mg", "ettoday", "udn.com", "chinatimes", "setn",
+    "ltn.com", "tvbs", "nownews", "yahoo.com", "line.me", "kocpc",
+    "ipeen", "foodie", "blog", "news", "magazine", "story",
+)
+
+
+def _tag_results(elements: list[dict], url: str) -> list[int]:
+    """在搜尋結果頁上，**先幫每個連結標好它是什麼**再交給模型。
+
+    不標的話模型只看得到標題文字 —— 而部落格的標題往往比訂位系統更像
+    答案（「鼎泰豐可以訂位嗎？完整攻略」），所以它每次都點文章，
+    點進去又臭又長，然後就退化了。
+    這是「模型提議、程式判斷」：程式不替它決定點哪個，但把它看不到的
+    東西（網域）翻譯成它看得到的字。
+    """
+    hits: list[int] = []
+    if "duckduckgo.com" not in (url or ""):
+        return hits
+    from urllib.parse import unquote, urlparse, parse_qs
+    for el in elements:
+        href = el.get("href") or ""
+        if not href:
+            continue
+        # DDG 的結果是包一層跳轉：/l/?uddg=<真正的網址>
+        if "/l/?" in href or "uddg=" in href:
+            q = parse_qs(urlparse(href).query).get("uddg")
+            if q:
+                href = unquote(q[0])
+        host = (urlparse(href).hostname or "").lower()
+        if not host or "duckduckgo" in host:
+            continue
+        low = href.lower()
+        if any(h in host or h in low for h in _BOOKING_HOSTS):
+            el["label"] = f"〔可以線上訂的系統〕{el.get('label', '')}"
+            hits.append(int(el.get("i", -1)))
+        elif any(h in host for h in _ARTICLE_HOSTS):
+            el["label"] = f"〔文章／新聞，不是訂位頁〕{el.get('label', '')}"
+        else:
+            el["label"] = f"〔{host}〕{el.get('label', '')}"
+    return [i for i in hits if i >= 0]
 
 
 def _junk_url(url: str) -> str:
@@ -595,6 +649,7 @@ class Session:
         await self._settle()
         try:
             elements = await self._page.evaluate(_COLLECT_JS, config.BROWSER_MAX_ELEMENTS)
+            booking = _tag_results(elements, self._page.url)
             try:
                 text = await self._page.evaluate(
                     "() => document.body ? document.body.innerText : ''")
@@ -614,6 +669,14 @@ class Session:
             raise
 
         text = re.sub(r"\n{3,}", "\n\n", (text or "").strip())[:config.BROWSER_PAGE_TEXT_CHARS]
+        # **標籤還不夠。** 部落格的標題往往比訂位系統更像答案
+        # （「鼎泰豐可以訂位嗎？完整攻略」），模型就是會去點那個。
+        # 所以把「該點哪一個」直接寫在頁面文字最前面 —— 它漏不掉。
+        if booking:
+            text = ("⚠️ 這一頁的搜尋結果裡有**可以線上訂的系統**："
+                    + "、".join(f"第 {i} 項" for i in booking[:3])
+                    + "。要訂位／報名的話**先點那個**，"
+                      "不要點標成〔文章／新聞〕的那幾項。\n\n" + text)
 
         # 順手留一張「沒畫編號」的乾淨截圖給進度查詢用。
         # 中途被問進度時直接拿這張 —— 不能在跑到一半時另外去截圖，
