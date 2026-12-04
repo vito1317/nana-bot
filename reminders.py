@@ -8,6 +8,20 @@
 重點處理：
   - **錯過的提醒**：機器人掛掉期間到期的，重啟後仍會送出並註明遲到
   - **重複提醒不補發**：每天的提醒漏了三天，不會一次跳三則，直接推進到下一次
+  - **提醒預設是私訊**：見下面「為什麼預設不貼在頻道」
+
+## 為什麼預設不貼在頻道 🔒
+
+原本每則提醒都會貼在設定它的那個頻道。一千多人的伺服器裡，
+四個人的吃藥提醒等於每天在大廳廣播四次「某某該吃藥了」——
+對其他一千人是雜訊，對那四個人是**把用藥狀況公告給所有人**。
+
+所以提醒**預設私訊給當事人**，只有看起來真的是講給一群人聽的
+（「提醒大家」「我們十點開會」）才貼在頻道。`should_be_private()` 就這一條規則。
+
+這個方向刻意不對稱：判成私訊而其實是公用的，頂多那群人沒看到一則提醒；
+判成公開而其實是私事，那件事就被一千個人看到了，收不回來。
+**不確定一律私訊。**
 """
 
 from __future__ import annotations
@@ -37,6 +51,7 @@ class Reminder:
     repeat: str
     kind: str = "remind"
     late_minutes: int = 0
+    private: bool = True        # 預設私訊（理由見模組開頭）
 
     def when_str(self) -> str:
         return self.due_at.strftime("%Y-%m-%d %H:%M")
@@ -70,6 +85,25 @@ def next_occurrence(dt: datetime, repeat: str, after: datetime) -> datetime | No
     return nxt if nxt > after else None
 
 
+#: 看起來是講給一群人聽的 → 才貼在頻道。
+#: 列得很窄是刻意的：漏判一個「大家」只是少一則公告，
+#: 多判一個「吃藥」就是把人的用藥狀況貼給整個伺服器看。
+_SHARED_HINTS = (
+    "大家", "各位", "我們", "咱們", "全體", "所有人", "everyone", "@everyone",
+    "團練", "開團", "揪團", "揪一下", "集合", "團購",
+)
+
+
+def should_be_private(text: str) -> bool:
+    """這則提醒要私訊，還是貼在頻道。
+
+    **預設私訊。** 提醒本來就是一個人設給自己的，一千人的頻道不需要看到。
+    只有明確在講一群人的時候才公開。
+    """
+    low = (text or "").lower()
+    return not any(h in low for h in _SHARED_HINTS)
+
+
 class ReminderStore:
     def __init__(self, db_path: str) -> None:
         self._lock = threading.Lock()
@@ -97,6 +131,23 @@ class ReminderStore:
             if "kind" not in cols:
                 self.conn.execute(
                     "ALTER TABLE reminders ADD COLUMN kind TEXT DEFAULT 'remind'")
+            # private：1=私訊給他、0=貼在原本那個頻道。
+            # **加欄位的同時把既有的提醒一起回填** —— 不這樣做的話，
+            # 已經在跑的那幾則吃藥提醒還是會繼續廣播，
+            # 要等當事人自己來改，但他根本不知道有這個選項。
+            if "private" not in cols:
+                self.conn.execute(
+                    "ALTER TABLE reminders ADD COLUMN private INTEGER DEFAULT 1")
+                rows = self.conn.execute(
+                    "SELECT id, text FROM reminders").fetchall()
+                shared = [r["id"] for r in rows
+                          if not should_be_private(r["text"])]
+                if shared:
+                    self.conn.execute(
+                        "UPDATE reminders SET private=0 WHERE id IN "
+                        f"({','.join('?' * len(shared))})", shared)
+                logger.info("🔒 提醒改成預設私訊：%d 則轉為私訊、%d 則維持公開",
+                            len(rows) - len(shared), len(shared))
             self.conn.execute("""
                 CREATE TABLE IF NOT EXISTS todos (
                     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,7 +197,8 @@ class ReminderStore:
 
     def add(self, user_id: int, user_name: str, channel_id: int,
             text: str, due_at: datetime, repeat: str,
-            kind: str = "remind") -> tuple[int | None, str]:
+            kind: str = "remind",
+            private: bool | None = None) -> tuple[int | None, str]:
         """回傳 (id, 錯誤訊息)。"""
         text = (text or "").strip()
         if not text:
@@ -175,19 +227,23 @@ class ReminderStore:
 
         with self._lock, self.conn:
             cur = self.conn.execute(
-                "INSERT INTO reminders (user_id,user_name,channel_id,text,due_at,repeat,created_at,kind)"
-                " VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO reminders"
+                " (user_id,user_name,channel_id,text,due_at,repeat,created_at,kind,private)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
                 (user_id, user_name, channel_id, text, due_at.strftime(FMT), repeat,
-                 datetime.now().strftime(FMT), kind),
+                 datetime.now().strftime(FMT), kind,
+                 int(should_be_private(text) if private is None else private)),
             )
         return cur.lastrowid, ""
 
     # ---- 查詢 ----
 
     def _row_to_reminder(self, r: sqlite3.Row) -> Reminder:
+        keys = r.keys()
         return Reminder(r["id"], r["user_id"], r["channel_id"], r["text"],
                         datetime.strptime(r["due_at"], FMT), r["repeat"] or "none",
-                        (r["kind"] if "kind" in r.keys() else None) or "remind")
+                        (r["kind"] if "kind" in keys else None) or "remind",
+                        private=bool(r["private"] if "private" in keys else 1))
 
     def list_for(self, user_id: int) -> list[Reminder]:
         with self._lock:
@@ -208,6 +264,14 @@ class ReminderStore:
                 (user_id, f"%{kw}%"),
             ).fetchall()
         return [self._row_to_reminder(r) for r in rows]
+
+    def set_private(self, user_id: int, rid: int, private: bool) -> bool:
+        """改一則提醒要私訊還是貼頻道。只有本人改得動（WHERE user_id）。"""
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE reminders SET private=? WHERE id=? AND user_id=? AND done=0",
+                (int(private), rid, user_id))
+        return cur.rowcount > 0
 
     def cancel(self, user_id: int, rid: int) -> bool:
         with self._lock, self.conn:
@@ -413,9 +477,11 @@ def store() -> ReminderStore:
 
 async def add(user_id: int, user_name: str, channel_id: int,
               text: str, due_at: datetime, repeat: str,
-              kind: str = "remind") -> tuple[int | None, str]:
+              kind: str = "remind",
+              private: bool | None = None) -> tuple[int | None, str]:
     return await asyncio.to_thread(
-        store().add, user_id, user_name, channel_id, text, due_at, repeat, kind)
+        store().add, user_id, user_name, channel_id, text, due_at, repeat,
+        kind, private)
 
 
 async def list_for(user_id: int) -> list[Reminder]:
@@ -424,6 +490,10 @@ async def list_for(user_id: int) -> list[Reminder]:
 
 async def find(user_id: int, keyword: str) -> list[Reminder]:
     return await asyncio.to_thread(store().find, user_id, keyword)
+
+
+async def set_private(user_id: int, rid: int, private: bool) -> bool:
+    return await asyncio.to_thread(store().set_private, user_id, rid, private)
 
 
 async def cancel(user_id: int, rid: int) -> bool:

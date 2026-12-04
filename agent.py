@@ -122,22 +122,36 @@ async def _tool_remind_create(d: dict, *, user_id: int, user_name: str,
                            context="（使用者想設提醒，但你沒聽懂是什麼時候。"
                                    "請溫柔地請他講明確一點，例如「明天早上9點」）")
 
-    rid, err = await reminders.add(tgt_id, tgt_name, channel_id, text, due, repeat)
+    # 他可以直接講要私訊還是貼頻道（「提醒大家」「這則貼在頻道」）；
+    # 沒講的話由 reminders.should_be_private 判斷 —— 預設私訊。
+    want = d.get("private")
+    private = None if want is None else bool(want)
+
+    rid, err = await reminders.add(tgt_id, tgt_name, channel_id, text, due, repeat,
+                                   private=private)
     if err:
         return AgentResult(handled=True, context=f"（提醒設定失敗：{err}。請告訴對方這件事）")
 
-    rem = reminders.Reminder(rid, tgt_id, channel_id, text, due, repeat)
-    logger.info("⏰ 新增提醒 #%d │ %s%s │ %s %s │ %s",
+    is_private = (reminders.should_be_private(text) if private is None else private)
+    rem = reminders.Reminder(rid, tgt_id, channel_id, text, due, repeat,
+                             private=is_private)
+    logger.info("⏰ 新增提醒 #%d │ %s%s │ %s %s │ %s │ %s",
                 rid, tgt_name, "（代設）" if for_other else "",
-                rem.when_str(), rem.repeat_str(), text)
+                rem.when_str(), rem.repeat_str(), text,
+                "🔒私訊" if is_private else "📢頻道")
 
     rep = f"（{rem.repeat_str()}）" if rem.repeat_str() else ""
+    # 講一句「我會私訊你」很重要：不講的話他到時候在頻道等不到，
+    # 會以為根本沒設成功。
+    where = ("到時候我**私訊**提醒他，不會貼在頻道"
+             if is_private else "到時候會貼在這個頻道")
     if for_other:
         context = (f"（管理員請你幫 {tgt_name} 設提醒，已設好：{rem.when_str()}{rep} "
-                   f"到時候會提醒他「{text}」。自然地確認一下）")
+                   f"到時候會提醒他「{text}」，{where}。自然地確認一下）")
     else:
-        context = (f"（你剛剛幫他設好提醒了：{rem.when_str()}{rep} 提醒他「{text}」。"
-                   f"自然地確認一下就好，不用重複太多細節）")
+        context = (f"（你剛剛幫他設好提醒了：{rem.when_str()}{rep} 提醒他「{text}」，"
+                   f"{where}。自然地確認一下就好，不用重複太多細節。"
+                   f"順便讓他知道他可以說「這則貼在頻道就好」來改）")
     return AgentResult(handled=True, context=context)
 
 
@@ -145,7 +159,8 @@ async def _tool_remind_list(_d: dict, *, user_id: int, **_kw) -> AgentResult:
     items = await reminders.list_for(user_id)
     if not items:
         return AgentResult(handled=True, context="（他目前沒有任何提醒。告訴他這件事）")
-    lines = [f"#{r.id} {r.when_str()} {r.repeat_str()} {r.text}".replace("  ", " ")
+    lines = [f"#{r.id} {r.when_str()} {r.repeat_str()} {r.text}"
+             f"（{'私訊' if r.private else '貼頻道'}）".replace("  ", " ")
              for r in items[:20]]
     return AgentResult(
         handled=True,
@@ -175,6 +190,43 @@ async def _tool_remind_cancel(d: dict, *, user_id: int, **_kw) -> AgentResult:
         context=(f"（已經幫他取消「{rem.text}」這個提醒了，自然地確認一下）"
                  if ok else "（取消失敗，可能已經被刪掉了）"),
     )
+
+
+async def _tool_remind_where(d: dict, *, user_id: int, **_kw) -> AgentResult:
+    """「吃藥提醒貼在頻道就好」「開會那則改成私訊我」。
+
+    只動投遞方式，不動時間也不動內容 —— 跟 pm 那套「一個工具只做一件事」
+    同樣的理由：改投遞方式時不該有機會把時間弄丟。
+    """
+    kw = str(d.get("text") or "").strip()
+    private = bool(d.get("private", True))
+    matches = await reminders.find(user_id, kw) if kw else await reminders.list_for(user_id)
+    matches = [r for r in matches if r.kind == "remind"]
+
+    if not matches:
+        return AgentResult(handled=True,
+                           context=f"（找不到跟「{kw}」有關的提醒。告訴他沒找到）")
+    if len(matches) > 1:
+        lines = [f"#{r.id} {r.when_str()} {r.text}" for r in matches[:10]]
+        return AgentResult(
+            handled=True,
+            context="（符合的提醒不只一個，請他說要改哪一個）\n" + "\n".join(lines))
+
+    rem = matches[0]
+    if rem.private == private:
+        now = "私訊" if private else "貼在頻道"
+        return AgentResult(handled=True,
+                           context=f"（「{rem.text}」本來就是{now}的，跟他說一下就好）")
+    ok = await reminders.set_private(user_id, rem.id, private)
+    logger.info("⏰ 提醒 #%d 改成 %s", rem.id, "🔒私訊" if private else "📢頻道")
+    if not ok:
+        return AgentResult(handled=True, context="（改不動，可能已經被取消了）")
+    return AgentResult(
+        handled=True,
+        context=(f"（已經把「{rem.text}」改成**私訊**給他了，頻道不會再看到）"
+                 if private else
+                 f"（已經把「{rem.text}」改成**貼在頻道**了。"
+                 f"提醒他一下：那個頻道裡的人都看得到這則提醒的內容）"))
 
 
 # ── 工具：主動關心 ──────────────────────────────────────
@@ -377,6 +429,7 @@ TOOLS = {
     "browse": _tool_browse,
     "remind_list": _tool_remind_list,
     "remind_cancel": _tool_remind_cancel,
+    "remind_where": _tool_remind_where,
     "checkin_set": _tool_checkin_set,
     "checkin_off": _tool_checkin_off,
     "checkin_on": _tool_checkin_on,
@@ -414,6 +467,9 @@ _HINTS = (
     "取消", "remind",
     # 待辦
     "待辦", "todo", "清單", "記一下", "幫我記", "做完", "完成了",
+    # 改投遞方式（私訊／貼頻道）
+    "私訊", "私密", "偷偷", "不要讓", "別讓", "大家看", "貼在頻道",
+    "公開", "只有我", "看得到",
     # 主動關心
     "關心", "陪我", "找我", "問我", "打擾", "別來", "不要來",
     # 天氣

@@ -1819,15 +1819,19 @@ async def slash_reminders(ctx: discord.ApplicationContext):
 
     embed = discord.Embed(
         title="⏰ 你的提醒",
-        description=f"共 {len(items)} 個。想取消的話跟我說「取消○○的提醒」就好。",
+        description=f"共 {len(items)} 個。想取消的話跟我說「取消○○的提醒」就好。\n"
+                    f"🔒 的提醒我會**私訊**給你；想改的話說「○○那則貼在頻道就好」。",
         color=0xFFB7C5,
     )
     for r in items[:25]:
         rep = f"　🔁 {r.repeat_str()}" if r.repeat_str() else ""
         label = "💛 主動關心" if r.kind == "checkin" else r.text
         icon = "💛" if r.kind == "checkin" else "⏰"
+        where = ("　🔒 只有你看得到" if r.private else "　📢 會貼在頻道")
         embed.add_field(name=f"{icon} #{r.id}　{label}",
-                        value=f"{r.when_str()}{rep}", inline=False)
+                        value=f"{r.when_str()}{rep}"
+                              + (where if r.kind == "remind" else ""),
+                        inline=False)
     await ctx.respond(embed=embed, ephemeral=True)
 
 
@@ -7657,6 +7661,46 @@ async def cleanup_sessions():
         logger.info("🧹 已清除 %d 個過期 session", count)
 
 
+#: 私訊送不出去時，上一次在頻道提醒他的時間（使用者 → timestamp）。
+#: 每天的吃藥提醒如果私訊是關的，沒有這個節流就會變成每天在頻道提醒一次，
+#: 等於換一個方式洗版。
+_dm_notice_at: dict[int, float] = {}
+
+
+async def _deliver_reminder(rem, channel, late: str) -> str:
+    """把提醒送到該去的地方。回傳送到哪（寫 log 用）。
+
+    私訊的提醒**內容絕對不會落到頻道**。私訊被關掉時只在頻道留一句
+    「你有一則提醒，但我傳不到你的私訊」—— 不講內容，他看得懂就好。
+    不然就本末倒置了：為了讓他收到吃藥提醒，反而把他在吃藥這件事公告出去。
+    """
+    body = f"⏰ <@{rem.user_id}> 提醒你：**{rem.text}**{late}"
+    if not rem.private:
+        await channel.send(body)
+        return "頻道"
+
+    try:
+        user = bot.get_user(rem.user_id) or await bot.fetch_user(rem.user_id)
+        dm = user.dm_channel or await user.create_dm()
+        await dm.send(body)
+        _dm_notice_at.pop(rem.user_id, None)
+        return "私訊"
+    except (discord.Forbidden, discord.HTTPException, AttributeError) as e:
+        logger.info("⏰ 提醒 #%d 私訊送不出去（%s），改在頻道提示", rem.id, e)
+
+    now = time.time()
+    last = _dm_notice_at.get(rem.user_id, 0)
+    if now - last < config.REMINDER_DM_NOTICE_COOLDOWN_H * 3600:
+        return "私訊失敗（最近提示過了，這次不吵）"
+    _dm_notice_at[rem.user_id] = now
+    with contextlib.suppress(discord.HTTPException):
+        await channel.send(
+            f"⏰ <@{rem.user_id}> 你有一則提醒，但我傳不到你的私訊 🥺\n"
+            f"-# 內容我先留著不公開。到伺服器設定把「允許伺服器成員私訊」"
+            f"打開就收得到了；或是跟我說「這則提醒貼在頻道就好」。")
+    return "私訊失敗（已在頻道提示）"
+
+
 @tasks.loop(seconds=config.REMINDER_CHECK_SECONDS)
 async def deliver_reminders():
     """把到期的提醒送出去。
@@ -7748,9 +7792,9 @@ async def deliver_reminders():
                     ago = f"{hrs} 小時 {mins} 分" if hrs else f"{mins} 分"
                     late = f"\n-# 抱歉晚了 {ago}，我剛才離線了 🥺"
 
-                await target.send(f"⏰ <@{rem.user_id}> 提醒你：**{rem.text}**{late}")
-                logger.info("⏰ 已送出提醒 #%d │ %s │ 遲到 %d 分",
-                            rem.id, rem.text, rem.late_minutes)
+                where = await _deliver_reminder(rem, target, late)
+                logger.info("⏰ 已送出提醒 #%d │ %s │ %s │ 遲到 %d 分",
+                            rem.id, rem.text, where, rem.late_minutes)
         except Exception as e:  # noqa: BLE001
             logger.warning("送出提醒 #%d 失敗：%s", rem.id, e)
         finally:

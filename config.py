@@ -805,6 +805,10 @@ REMINDER_MAX_DAYS: int = int(os.getenv("REMINDER_MAX_DAYS", "365"))
 REMINDER_CHECK_SECONDS: int = int(os.getenv("REMINDER_CHECK_SECONDS", "30"))
 # 遲到超過這麼久才在訊息裡致歉（低於此視為排程正常誤差）
 REMINDER_LATE_NOTICE_MINUTES: int = int(os.getenv("REMINDER_LATE_NOTICE_MINUTES", "3"))
+# 提醒預設私訊（見 reminders.should_be_private）。私訊被關掉時，
+# 最多多久在頻道提示他一次 —— 沒有這個節流，每天的提醒會變成每天在頻道提示。
+REMINDER_DM_NOTICE_COOLDOWN_H: int = int(
+    os.getenv("REMINDER_DM_NOTICE_COOLDOWN_H", "24"))
 TODO_MAX_PER_USER: int = int(os.getenv("TODO_MAX_PER_USER", "50"))
 # 主動關心遲到超過這麼久就跳過這一次 —— 半夜補一句「早安」很怪
 CHECKIN_SKIP_LATE_MINUTES: int = int(os.getenv("CHECKIN_SKIP_LATE_MINUTES", "120"))
@@ -861,10 +865,13 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
   "repeat": "none|daily|weekly|weekdays",
   "text": "對象內容",
   "url": "只有 browse 且他有給網址時才填",
-  "query": "只有 browse 且沒給網址時才填：搜尋關鍵字"}}
+  "query": "只有 browse 且沒給網址時才填：搜尋關鍵字",
+  "private": true/false（只有提醒相關的 action 才填，見下面）}}
 
 可用的 action：
 - remind_create／remind_list／remind_cancel — 有指定時間的提醒
+- remind_where — **只改一則提醒要私訊還是貼在頻道**（不動時間、不動內容）
+  text 放要找哪一則（關鍵字就好），private 放 true（私訊）或 false（貼頻道）
 - todo_add／todo_list／todo_done — 沒有時間、只是記下來的待辦
 - checkin_set／checkin_off／checkin_on — 主動關心的開關
   （checkin_off = 他不想被主動打擾；checkin_on = 願意讓奈奈偶爾主動找他）
@@ -889,6 +896,12 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
 - 沒講幾點：早上 09:00、中午 12:00、下午 15:00、晚上 20:00
 - 「每天」→ daily；「每週X」→ weekly；「平日/上班日」→ weekdays
 - text 不要包含時間字眼，也不要包含「提醒我」「幫我記」這些字
+- **private 沒把握就不要填** —— 不填的話程式會自己判斷（預設私訊）。
+  只有他**明講**了才填：
+  • 「提醒大家」「我們十點開會」「貼在頻道」「大家看得到」→ private: false
+  • 「偷偷提醒我」「不要讓別人看到」「私訊我就好」→ private: true
+- 他在講「那則提醒不要給大家看到」「吃藥那個貼在頻道就好」這種
+  **只想換投遞方式**的話 → remind_where，不要用 remind_create 再設一次
 - 只是聊天、抱怨、訴苦 → none
 - 提到過去的事（「昨天我忘了吃藥」）→ none
 - 問你自己的事、要你寫東西或翻譯 → none
@@ -899,6 +912,15 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
 
 輸入：每天晚上10點提醒我吃藥
 輸出：{{"action":"remind_create","when":"...","repeat":"daily","text":"吃藥"}}
+
+輸入：提醒大家明天十點開會
+輸出：{{"action":"remind_create","when":"...","repeat":"none","text":"開會","private":false}}
+
+輸入：吃藥那則提醒不要讓大家看到
+輸出：{{"action":"remind_where","text":"吃藥","private":true}}
+
+輸入：開會那則貼在頻道就好
+輸出：{{"action":"remind_where","text":"開會","private":false}}
 
 輸入：幫我記一下要買牛奶
 輸出：{{"action":"todo_add","when":"","repeat":"none","text":"買牛奶"}}
