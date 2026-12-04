@@ -1,0 +1,213 @@
+"""用講的開投票：規格擋得住、席次算得對、該不做的時候不做。
+
+最重要的是**投完之後那個自動任務**：平手不做、沒人投不做、
+人數要算對（那個數字會變成真的訂位人數）。
+"""
+import sys, tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import config                      # noqa: E402
+import polls                       # noqa: E402
+
+tmp = Path(tempfile.mkdtemp())
+polls._DB_PATH = tmp / "polls.db"
+
+ok = []
+def ck(n, c, note=""):
+    ok.append(bool(c)); print(f"  {'✅' if c else '❌'} {n} {note}")
+
+def spec(**kw):
+    d = {"question": "週六去哪？", "options": ["鼎泰豐", "海底撈"]}
+    d.update(kw)
+    return polls.read_spec(d)
+
+
+print("  ── 規格檢查 ──")
+sp = spec()
+ck("正常的收得下", sp.ok and len(sp.options) == 2)
+ck("預設投一天", sp.hours == config.POLL_DEFAULT_HOURS)
+ck("沒題目就不開", not spec(question="").ok)
+ck("**選項少於兩個不開**", not spec(options=["好"]).ok)
+ck("選項重複會去掉（不然會有兩顆一樣的按鈕）",
+   spec(options=["A", "A", "B"]).options == ["A", "B"])
+ck("選項最多 10 個",
+   len(spec(options=[f"第{i}" for i in range(30)]).options)
+   == config.POLL_MAX_OPTIONS)
+ck("題目過長會截斷",
+   len(spec(question="週" * 900).question) <= config.POLL_QUESTION_MAX)
+ck("選項過長會截斷",
+   all(len(o) <= config.POLL_OPTION_MAX
+       for o in spec(options=["好" * 300, "不好" * 300]).options))
+ck("**@everyone 拔掉**（不然等於借她的權限廣播）",
+   "@everyone" not in spec(question="@everyone 週六去哪").question)
+ck("@某人也拔掉", "<@123>" not in spec(options=["<@123> 說好", "B"]).options[0])
+ck("時數有上限", spec(hours=99999).hours == config.POLL_MAX_HOURS)
+ck("時數至少一小時", spec(hours=0).hours >= 1)
+ck("看不懂的時數退回預設", spec(hours="很久").hours == config.POLL_DEFAULT_HOURS)
+
+
+print("  ── 後續任務的佔位符 ──")
+ck("{結果} 原地替換", polls.fill("去 {結果} 訂位", "鼎泰豐") == "去 鼎泰豐 訂位")
+ck("【選項】也認", polls.fill("去【選項】訂位", "鼎泰豐") == "去鼎泰豐訂位")
+ck("{winner} 也認", "鼎泰豐" in polls.fill("book {winner}", "鼎泰豐"))
+ck("**沒寫佔位符就補在後面**，不要硬塞進句子",
+   polls.fill("幫我訂位", "鼎泰豐") == "幫我訂位（投票結果是「鼎泰豐」）")
+ck("預覽看得出佔位符會變什麼",
+   polls.PLACEHOLDER_DEMO in polls.preview("去 {結果} 訂位"))
+ck("沒佔位符的預覽就是原文", polls.preview("幫我訂位") == "幫我訂位")
+
+
+print("  ── 席次：一個人代表幾位 ──")
+ck("「站兩位」", polls.read_seats({"seats": 2})[0] == 2)
+ck("「帶一位朋友」= 2 位（原本那票換掉，不是另外加）",
+   polls.read_seats({"plus": 1})[0] == 2)
+ck("「帶兩個」= 3 位", polls.read_seats({"plus": 2})[0] == 3)
+ck("**看不懂就不要猜**", polls.read_seats({"seats": "幾個"})[0] is None)
+ck("至少一位", polls.read_seats({"seats": 0})[0] is None)
+ck("有上限（聽岔成 50 位，餐廳就是 50 個空位）",
+   polls.read_seats({"seats": 999})[0] is None)
+
+polls.set_seats(1, 111, 2, by=9)
+polls.set_seats(1, 222, 3, by=9)
+ck("記得住", polls.seats_for(1) == {111: 2, 222: 3})
+polls.set_seats(1, 111, 2, by=9)
+ck("**同一個人講兩次不會愈加愈多**", polls.seats_for(1)[111] == 2)
+polls.set_seats(1, 111, 1, by=9)
+ck("設回 1 就等於取消", 111 not in polls.seats_for(1))
+ck("不同投票互不影響", polls.seats_for(2) == {})
+
+
+print("  ── 開票 ──")
+class FakeAnswer:
+    def __init__(self, text, voters): self.text = text; self._v = voters
+    @property
+    def count(self): return len(self._v)
+    def voters(self):
+        class It:
+            def __init__(s, v): s.v = list(v)
+            def __aiter__(s): return s
+            async def __anext__(s):
+                if not s.v: raise StopAsyncIteration
+                return type("U", (), {"id": s.v.pop(0)})()
+        return It(self._v)
+class FakePoll:
+    def __init__(self, answers): self.answers = answers
+
+import asyncio
+def run(c): return asyncio.get_event_loop().run_until_complete(c)
+
+poll = FakePoll([FakeAnswer("鼎泰豐", [1, 2]), FakeAnswer("海底撈", [3, 4, 5])])
+t = run(polls.tally(poll))
+ck("沒席次 → 純票數", t.winners == ["海底撈"] and t.total == 5)
+ck("沒席次時不打任何一次 API（weighted=False）", not t.weighted)
+
+# 毛毛(1) 帶一位朋友、vito(2) 站三位 → 鼎泰豐 2 票但 5 位，反超海底撈
+t = run(polls.tally(poll, {1: 2, 2: 3}))
+ck("**有人代表多位 → 用人數排名**", t.winners == ["鼎泰豐"])
+ck("人數算得對（2+3=5）", t.head_count("鼎泰豐") == 5)
+ck("沒設席次的人還是算一位", t.head_count("海底撈") == 3)
+ck("票數本身不變", dict(t.counts)["鼎泰豐"] == 2)
+ck("得票那邊的總人數", t.winner_heads == 5)
+ck("結果文字會標人數", "5 位" in t.text() and "2 票" in t.text())
+
+print("  ── 該不該接著做 ──")
+go, why = polls.should_run(run(polls.tally(poll)))
+ck("有贏家就做", go)
+tie = FakePoll([FakeAnswer("A", [1, 2]), FakeAnswer("B", [3, 4])])
+go, why = polls.should_run(run(polls.tally(tie)))
+ck("**平手不做**（自動照擲硬幣的結果訂位，錯了是真的訂錯家）",
+   not go and "平手" in why)
+empty = FakePoll([FakeAnswer("A", []), FakeAnswer("B", [])])
+tl = run(polls.tally(empty))
+go, why = polls.should_run(tl)
+ck("**沒人投不做**", not go and tl.nobody_voted)
+ck("沒人投時文字講得清楚", "沒有人投票" in tl.text())
+
+
+print("  ── 工單寫清楚了沒 ──")
+order = polls.task_with_result("去 {結果} 訂位", "鼎泰豐", "週六去哪？", heads=6)
+ck("佔位符填好了", "去 鼎泰豐 訂位" in order)
+ck("**人數寫進去了**（不寫模型會自己猜一個）", "6" in order)
+ck("**先查有沒有位**", "先查有沒有位子" in order)
+ck("沒位不要硬訂", "不要硬訂" in order and "不要自己改日期" in order)
+ck("個資要問本人、不能自己編", "問他本人" in order and "不要自己編" in order)
+ck("送出前要確認", "送出之前一定要先問過他" in order)
+ck("**不管成敗都要回報**", "不管最後有沒有訂成" in order)
+ck("不知道人數時不要瞎填",
+   "要問他" in polls.task_with_result("訂位", "A", "去哪", heads=0))
+
+
+print("  ── 後續任務的待辦清單 ──")
+ends = datetime.now() - timedelta(minutes=1)
+polls.remember(77, 1, 2, 9, "週六去哪？", "去 {結果} 訂位", ends)
+ck("到期的撈得到", [r["message_id"] for r in polls.due()] == [77])
+ck("還沒到期的撈不到",
+   (polls.remember(78, 1, 2, 9, "x", "y", datetime.now() + timedelta(hours=5))
+    or 78 not in [r["message_id"] for r in polls.due()]))
+ck("tracked 查得到", polls.tracked(77) is not None)
+polls.settle(77, polls.DONE)
+ck("處理完就不會再撈到", 77 not in [r["message_id"] for r in polls.due()])
+polls.forget(78)
+ck("**投票被刪掉 → 後續任務一起取消**", polls.tracked(78) is None)
+
+
+print("  ── 誰開的、誰能動 ──")
+mark = polls.OPENER_MARK.format(user_id=4242)
+ck("誰開的記在訊息裡（不另外存）",
+   polls.opener_of(type("M", (), {"content": mark})()) == 4242)
+ck("沒有記號就是 None",
+   polls.opener_of(type("M", (), {"content": "隨便一則訊息"})()) is None)
+
+class P:
+    def __init__(self, mm=False): self.manage_messages = mm
+class Ch:
+    def __init__(self, mm=False): self._p = P(mm)
+    def permissions_for(self, _u): return self._p
+me = type("U", (), {"id": 111})()
+ck("本人改自己 → 可以", polls.may_set_seats(me, 111, 999, Ch()).ok)
+ck("開投票的人改別人 → 可以", polls.may_set_seats(me, 222, 111, Ch()).ok)
+ck("**路人改別人 → 不行**", not polls.may_set_seats(me, 222, 999, Ch()).ok)
+ck("管理員改別人 → 可以", polls.may_set_seats(me, 222, 999, Ch(True)).ok)
+
+
+print("  ── 問目前狀況 ──")
+live = FakePoll([FakeAnswer("鼎泰豐", [1, 2]), FakeAnswer("海底撈", [3])])
+t = run(polls.tally(live, {1: 2}))
+ck("投票進行中也算得出人數", t.head_count("鼎泰豐") == 3)
+ck("領先的是人數多的那個", t.winners == ["鼎泰豐"])
+ck("總人數看得出來", t.winner_heads == 3)
+t0 = run(polls.tally(FakePoll([FakeAnswer("A", []), FakeAnswer("B", [])])))
+ck("還沒有人投的時候不會炸", t0.nobody_voted and t0.winner_heads == 0)
+
+
+print("  ── 接上去了沒 ──")
+main = (ROOT / "main.py").read_text()
+ck("開之前有確認卡（投票貼出去就不能改）", "class PollConfirmView" in main)
+ck("確認卡只有本人按得動", "這是別人要開的投票" in main)
+ck("按下去那一刻再檢查一次權限",
+   main.count("polls.may_open") >= 2)
+ck("**名字比對重用舉發那一套**", "moderation.find_target" in main)
+ck("比到好幾個人時先選投過票的", "voted = [g for g in guesses" in main)
+ck("排程有掛上去", "close_polls.start()" in main)
+ck("**後續任務在私訊裡跑**（個資不在公開頻道問）",
+   "create_dm()" in main[main.index("async def _announce_poll"):])
+ck("私訊不通就不做，也不在頻道問個資",
+   "沒有在公開頻道問個資" in main)
+ck("**任務整個掛掉也要回報**", "async def _run_poll_followup" in main)
+pl = (ROOT / "polls.py").read_text()
+ck("polls.py 不碰模型（判斷都在 agent/main）",
+   "llm_client" not in pl)
+ag = (ROOT / "agent.py").read_text()
+for act in ("poll_create", "poll_end", "poll_seats", "poll_status"):
+    ck(f"{act} 有註冊", f'"{act}"' in ag)
+ck("模型知道這些 action", "poll_seats" in (ROOT / "config.py").read_text())
+ck("問得到目前人數", "async def handle_poll_status" in main)
+ck("問狀況時不會真的 tag 到人",
+   "AllowedMentions.none()" in main[main.index("async def handle_poll_status"):])
+ck("投票剛結束也問得到", "only_live=False" in main)
+
+print(f"\n（{sum(ok)}/{len(ok)}）")
+sys.exit(0 if all(ok) else 1)

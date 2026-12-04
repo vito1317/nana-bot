@@ -23,6 +23,7 @@ from datetime import datetime
 
 import config
 import llm_client
+import polls
 import reminders
 import weather
 
@@ -47,6 +48,12 @@ class AgentResult:
     browse_task: str = ""
     browse_url: str = ""
     browse_query: str = ""      # 沒給網址時，用這個關鍵字去搜（不是整句話）
+    # 開投票：這裡只負責把規格整理好，真正要貼到哪個頻道、那個人有沒有資格
+    # 在那裡開，由 main.py 比對真的 Discord 物件（見 polls.may_open）
+    poll: dict | None = None
+    poll_end: str = ""          # 要結束的投票（他講的關鍵字）
+    poll_seats: dict | None = None   # 誰代表幾位（名字還沒對應成人）
+    poll_status: str = ""            # 要看哪個投票的目前狀況
 
 
 def _now_header() -> str:
@@ -227,6 +234,67 @@ async def _tool_remind_where(d: dict, *, user_id: int, **_kw) -> AgentResult:
                  if private else
                  f"（已經把「{rem.text}」改成**貼在頻道**了。"
                  f"提醒他一下：那個頻道裡的人都看得到這則提醒的內容）"))
+
+
+# ── 工具：投票 ──────────────────────────────────────────
+
+async def _tool_poll_create(d: dict, **_kw) -> AgentResult:
+    """開一個投票。
+
+    這裡**只檢查形狀**（題目有沒有、選項夠不夠、長度）。
+    「能不能在那個頻道開」是權限問題，要拿真的 Discord 物件才判得了，
+    所以留給 main.py —— 這個模組連 discord 都沒 import。
+    """
+    sp = polls.read_spec(d)
+    if not sp.ok:
+        return AgentResult(handled=True,
+                           context=f"（他想開投票，但{sp.error}。請他講清楚一點，"
+                                   f"例如「開投票問大家週六去哪，選 A、B、C」）")
+    return AgentResult(handled=True, poll={
+        "question": sp.question, "options": sp.options, "hours": sp.hours,
+        "multi": sp.multi, "channel": sp.channel, "after": sp.after,
+    })
+
+
+async def _tool_poll_end(d: dict, **_kw) -> AgentResult:
+    """提前結束一個投票。找哪一個、有沒有資格結束，都在 main.py 判。"""
+    return AgentResult(handled=True,
+                       poll_end=str(d.get("text") or "").strip() or "*")
+
+
+async def _tool_poll_status(d: dict, **_kw) -> AgentResult:
+    """「現在幾個人要去？」—— 投票還在跑的時候看目前狀況。"""
+    return AgentResult(handled=True,
+                       poll_status=str(d.get("text") or "").strip() or "*")
+
+
+async def _tool_poll_seats(d: dict, **_kw) -> AgentResult:
+    """「毛毛、vito、橋本都各帶一位」—— 一次設好幾個人代表幾位。
+
+    這裡只整理成 [(名字, 幾位), ...]。**名字要對應到真的是誰**
+    得拿伺服器成員名單比對，那是 main.py 的事。
+    """
+    rows = d.get("people")
+    if not isinstance(rows, list) or not rows:
+        # 只講了一個人時模型有時候會用扁平的寫法，一樣收
+        rows = [d] if d.get("who") else []
+    people, bad = [], []
+    for r in rows[:config.POLL_MAX_SEAT_ROWS]:
+        if not isinstance(r, dict):
+            continue
+        who = str(r.get("who") or "").strip()
+        n, err = polls.read_seats(r)
+        if not who:
+            continue
+        (people.append({"who": who, "seats": n}) if n else bad.append(f"{who}（{err}）")
+         )
+    if not people:
+        why = "、".join(bad) if bad else "沒聽出是誰、幾位"
+        return AgentResult(handled=True,
+                           context=f"（他想調投票的人數但{why}。"
+                                   f"請他講清楚，例如「毛毛帶一位朋友」）")
+    return AgentResult(handled=True,
+                       poll_seats={"people": people, "text": str(d.get("text") or "")})
 
 
 # ── 工具：主動關心 ──────────────────────────────────────
@@ -430,6 +498,10 @@ TOOLS = {
     "remind_list": _tool_remind_list,
     "remind_cancel": _tool_remind_cancel,
     "remind_where": _tool_remind_where,
+    "poll_create": _tool_poll_create,
+    "poll_end": _tool_poll_end,
+    "poll_seats": _tool_poll_seats,
+    "poll_status": _tool_poll_status,
     "checkin_set": _tool_checkin_set,
     "checkin_off": _tool_checkin_off,
     "checkin_on": _tool_checkin_on,
@@ -460,6 +532,26 @@ def _looks_like_request(text: str) -> bool:
     return any(r.search(text) for r in _REQUEST_RES)
 
 
+#: 「某某代表幾個人」的講法。這裡用規則不用關鍵字表 ——
+#: 實測「Kt 站三位，小美帶兩個朋友」整句被擋在門外，因為表裡只寫了
+#: 「站兩位」和「帶朋友」。數字和量詞的組合窮舉不完。
+_NUM = r"[一二兩三四五六七八九十0-9]+"
+_SEAT_RES = (
+    # 站三位／算兩個／佔 2 個位子。
+    # 刻意不收「有」「要」—— 「有三個小孩」「要三天」會一直誤中
+    re.compile(rf"(站|算|佔|占)\s*{_NUM}\s*(位|個|人)"),
+    # 帶一位／帶兩個朋友／帶人去
+    re.compile(rf"帶\s*(?:{_NUM})?\s*(?:個|位)?\s*(朋友|人|同事|家人|小孩|伴|女友|男友)"),
+    # +1 / ＋2
+    re.compile(r"[＋+]\s*[0-9０-９]"),
+)
+
+
+def _looks_like_seats(text: str) -> bool:
+    """「毛毛帶一位朋友」這種調人數的話。"""
+    return any(r.search(text or "") for r in _SEAT_RES)
+
+
 _HINTS = (
     # 提醒
     "提醒", "叫我", "記得", "別忘", "不要忘", "鬧鐘", "行程",
@@ -484,6 +576,15 @@ _HINTS = (
     # 只讀文字（讀連結）答不出設計和排版
     "排版", "設計", "配色", "版面", "介面", "ui", "好不好看", "長什麼樣", "跑版",
     "乘以", "除以", "平方", "開根號",
+    # 投票
+    "投票", "表決", "票選", "poll", "開票", "民調", "調查一下",
+    "大家選", "大家投", "問大家", "問問大家",
+    # 一個人代表幾位
+    "帶一位", "帶一個", "帶朋友", "站兩位", "站幾位", "算兩位", "算一位",
+    "幾位", "位子", "佔位", "加一個", "多一個", "一起去", "也要去",
+    # 問目前狀況
+    "幾個人", "多少人", "多少位", "幾票", "目前", "現在是", "投到",
+    "票數", "結果", "誰投", "有誰",
 )
 
 
@@ -504,7 +605,7 @@ async def handle(text: str, *, user_id: int, user_name: str, channel_id: int,
     # 剛剛才做過瀏覽任務 → 放寬門檻。「換一間好了」這種話沒有任何關鍵字，
     # 但在那個情境下幾乎一定是要你接著做，不該被擋在門外變成純聊天。
     if not (any(h in text for h in _HINTS) or _looks_like_request(text)
-            or last_browse):
+            or _looks_like_seats(text) or last_browse):
         return AgentResult()
 
     d = await _decide(text, last_browse)

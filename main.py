@@ -47,6 +47,7 @@ import memory
 import moderation
 import reactions
 import reaction_memory
+import polls
 import reminders
 import settings_nl
 import focus_review
@@ -227,6 +228,8 @@ async def on_ready():
         update_profile_stats.start()
     if config.DIGEST_ENABLED and not post_digests.is_running():
         post_digests.start()
+    if config.POLL_ENABLED and not close_polls.is_running():
+        close_polls.start()
 
 
 async def _activity_resume(user_id: int, **kw) -> None:
@@ -1258,6 +1261,29 @@ async def handle_direct_conversation(
             agent_result = agent.AgentResult(
                 handled=True,
                 context="（瀏覽器操作只開放給管理員，跟他說你這件事沒辦法幫他做）")
+
+    # ── 投票 ──
+    # 這三條都會自己回話（確認卡／結果／人數），所以直接結束這一輪
+    if agent_result.poll is not None:
+        await progress.clear()
+        session.add_message("user", f"[{user_name}] 說：{content}")
+        await handle_poll_request(message, agent_result.poll)
+        return
+    if agent_result.poll_seats is not None:
+        await progress.clear()
+        session.add_message("user", f"[{user_name}] 說：{content}")
+        await handle_poll_seats(message, agent_result.poll_seats)
+        return
+    if agent_result.poll_end:
+        await progress.clear()
+        session.add_message("user", f"[{user_name}] 說：{content}")
+        await handle_poll_end(message, agent_result.poll_end)
+        return
+    if agent_result.poll_status:
+        await progress.clear()
+        session.add_message("user", f"[{user_name}] 說：{content}")
+        await handle_poll_status(message, agent_result.poll_status)
+        return
 
     if agent_result.reply:
         await progress.clear()
@@ -5876,6 +5902,362 @@ async def guilds_leave(ctx: discord.ApplicationContext, guild_id: str):
 
 
 # ═══════════════════════════════════════════════════════
+# 用講的開投票 🗳️（模組在 polls.py）
+# ═══════════════════════════════════════════════════════
+
+
+def _poll_preview(sp: polls.Spec, channel, opener) -> discord.Embed:
+    embed = discord.Embed(
+        title="🗳️ 這樣開可以嗎？",
+        description=f"**{sp.question}**",
+        color=0xFFB7C5)
+    embed.add_field(
+        name=f"選項（{len(sp.options)} 個）",
+        value="\n".join(f"{i}. {o}" for i, o in enumerate(sp.options, 1)),
+        inline=False)
+    embed.add_field(name="開在哪", value=channel.mention, inline=True)
+    embed.add_field(name="投多久", value=polls.duration_text(sp.hours), inline=True)
+    embed.add_field(name="可不可以複選", value="可以" if sp.multi else "只能選一個",
+                    inline=True)
+    if sp.after:
+        embed.add_field(
+            name="🤖 投完之後我會接著做",
+            value=(f"{polls.preview(sp.after)}\n"
+                   f"-# 只有在**有人投票而且沒有平手**的時候才會做。\n"
+                   f"-# 需要你的個人資料時我**私訊**問你，"
+                   f"**送出前也一定會先問過你**才按下去。"),
+            inline=False)
+    embed.set_footer(text=f"{opener.display_name} 要開的｜"
+                          f"貼出去之後就不能改內容了，所以先給你看一眼")
+    return embed
+
+
+class PollConfirmView(discord.ui.View):
+    """貼出去之前的那一道確認。
+
+    Discord 的投票**貼出去就不能改**（只能結束或刪掉），題目或選項被聽岔了
+    就是在頻道留一則錯的投票，而且所有人都收到通知了。
+    一個按鍵的成本，比刪掉重開低得多。
+    """
+
+    def __init__(self, sp: polls.Spec, channel, opener_id: int) -> None:
+        super().__init__(timeout=config.POLL_CONFIRM_TTL)
+        self.sp = sp
+        self.channel = channel
+        self.opener_id = opener_id
+        self.msg: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.opener_id:
+            await interaction.response.send_message(
+                "這是別人要開的投票喔 🌸", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self) -> None:
+        for item in self.children:
+            item.disabled = True
+        if self.msg is not None:
+            with contextlib.suppress(discord.HTTPException):
+                await self.msg.edit(content="-# 太久沒回應，這個投票就先不開了 🌸",
+                                    view=self)
+
+    @discord.ui.button(label="🗳️ 開下去", style=discord.ButtonStyle.success)
+    async def go(self, _b: discord.ui.Button,
+                 interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        sp = self.sp
+        # 按下去的這一刻再檢查一次權限 —— 從送出預覽到他按確認之間，
+        # 權限可能已經被改掉了
+        allowed = polls.may_open(interaction.user, self.channel,
+                                 self.channel.guild.me)
+        if not allowed.ok:
+            await interaction.response.edit_message(
+                content=f"開不成 🥲 {allowed.why}", embed=None, view=self)
+            return
+
+        try:
+            sent = await self.channel.send(
+                content=polls.OPENER_MARK.format(user_id=self.opener_id),
+                poll=polls.build(sp))
+        except discord.HTTPException as e:
+            logger.warning("🗳️ 開投票失敗：%s", e)
+            await interaction.response.edit_message(
+                content=f"開不成 🥲（{e}）", embed=None, view=self)
+            return
+
+        polls.take_slot(self.opener_id, self.channel.id)
+        logger.info("🗳️ %s 開了投票 │ #%s │ %s │ %d 個選項 │ %s%s",
+                    interaction.user.display_name, self.channel.name,
+                    sp.question[:40], len(sp.options),
+                    polls.duration_text(sp.hours),
+                    f" │ 後續：{sp.after[:40]}" if sp.after else "")
+
+        extra = ""
+        if sp.after:
+            ends = datetime.now() + timedelta(hours=sp.hours)
+            polls.remember(sent.id, self.channel.id, self.channel.guild.id,
+                           self.opener_id, sp.question, sp.after, ends)
+            extra = (f"\n🤖 投完之後我會接著去「{sp.after}」，"
+                     f"到時候私訊你。")
+        await interaction.response.edit_message(
+            content=f"🗳️ 開好了 → {sent.jump_url}{extra}", embed=None, view=self)
+
+    @discord.ui.button(label="算了", style=discord.ButtonStyle.secondary)
+    async def cancel(self, _b: discord.ui.Button,
+                     interaction: discord.Interaction) -> None:
+        for item in self.children:
+            item.disabled = True
+        self.stop()
+        await interaction.response.edit_message(
+            content="好，那就不開 🌸", embed=None, view=self)
+
+
+async def handle_poll_request(message: discord.Message, spec: dict) -> None:
+    """他要開投票。先把頻道對出來、檢查他有沒有資格，再給他看預覽。"""
+    sp = polls.read_spec(spec)
+    if not sp.ok:
+        await message.reply(f"這個投票我開不出來 🥲 {sp.error}", mention_author=False)
+        return
+    if message.guild is None:
+        await message.reply("投票要在伺服器的頻道裡開喔，私訊沒辦法 🌸",
+                            mention_author=False)
+        return
+
+    target = message.channel
+    if sp.channel:
+        cid, err = _GuildLookup(message.guild).channel(sp.channel)
+        if cid is None:
+            await message.reply(f"找不到「{sp.channel}」這個頻道 🥲 {err}",
+                                mention_author=False)
+            return
+        target = message.guild.get_channel(cid) or message.channel
+
+    allowed = polls.may_open(message.author, target, message.guild.me)
+    if not allowed.ok:
+        await message.reply(f"{allowed.why} 🥲", mention_author=False)
+        return
+
+    view = PollConfirmView(sp, target, message.author.id)
+    view.msg = await message.reply(
+        embed=_poll_preview(sp, target, message.author), view=view,
+        mention_author=False)
+
+
+async def _find_poll(channel, keyword: str = "*",
+                    *, only_live: bool = True) -> discord.Message | None:
+    """在這個頻道最近的訊息裡，找奈奈開的那個投票。
+
+    往回翻而不是查資料庫 —— 她開的投票就在頻道裡，Discord 已經存了。
+    """
+    try:
+        async for m in channel.history(limit=config.POLL_SEARCH_BACK):
+            if m.author.id != bot.user.id or m.poll is None:
+                continue
+            if only_live and m.poll.has_ended():
+                continue
+            if keyword in ("*", "") or keyword in (m.poll.question.text or ""):
+                return m
+    except discord.HTTPException as e:
+        logger.warning("🗳️ 翻頻道歷史找投票失敗：%s", e)
+    return None
+
+
+def _who_is(guild, name: str, voters: set[int]):
+    """他講的「毛毛」是誰。
+
+    直接用舉發那套比對（`moderation.find_target`）—— 它已經在處理
+    「超偉大的黑暗魔女毛毛」「【窮鬼】vito.ipynb」這種**滿是裝飾的暱稱**，
+    沒道理為了投票再寫第二套：兩套比對一定會有結果不一樣的那天。
+
+    這裡多加一條投票專屬的消歧義：**比到好幾個人時，先選投過票的那個。**
+    會被調整席次的本來就是投票的人，這一條幾乎都對。
+    """
+    guesses = moderation.find_target(guild, name, expand_similar=False)
+    if not guesses:
+        return None, f"找不到「{name}」"
+    if len(guesses) == 1:
+        return guesses[0].member, ""
+    voted = [g for g in guesses if g.member.id in voters]
+    if len(voted) == 1:
+        return voted[0].member, ""
+    names = "、".join(g.member.display_name for g in guesses[:4])
+    return None, f"「{name}」對得上好幾個人（{names}），你說的是哪一位？"
+
+
+async def _poll_voters(poll) -> dict[int, str]:
+    """投了票的人：id → 他選的選項。拿來消歧義，也拿來講「他還沒投」。"""
+    out: dict[int, str] = {}
+    try:
+        for a in getattr(poll, "answers", []) or []:
+            async for voter in a.voters():
+                out[voter.id] = str(a.text)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("🗳️ 撈投票者失敗：%s", e)
+    return out
+
+
+async def handle_poll_seats(message: discord.Message, spec: dict) -> None:
+    """「毛毛、vito、橋本都各帶一位」—— 調整誰代表幾個人。
+
+    做法是**換掉**那一票的權重，不是另外加一票：
+    毛毛原本算 1 位，設成 2 之後就是 2 位，不會變成 3 位。
+    所以同一句話講兩次不會愈加愈多。
+    """
+    if message.guild is None:
+        await message.reply("投票在伺服器的頻道裡才有 🌸", mention_author=False)
+        return
+    poll_msg = await _find_poll(message.channel)
+    if poll_msg is None:
+        await message.reply(
+            "這個頻道裡沒有進行中的投票耶 🥲\n"
+            "-# 要先有投票，才有「誰代表幾位」這回事。", mention_author=False)
+        return
+
+    opener = polls.opener_of(poll_msg)
+    voters = await _poll_voters(poll_msg.poll)
+    done, missing, pending = [], [], []
+    for row in spec.get("people", []):
+        member, err = _who_is(message.guild, row["who"], set(voters))
+        if member is None:
+            missing.append(err)
+            continue
+        # 改別人的席次要有資格；改自己的永遠可以
+        ok = polls.may_set_seats(message.author, member.id, opener,
+                                 message.channel)
+        if not ok.ok:
+            missing.append(f"{member.display_name}（{ok.why}）")
+            continue
+        polls.set_seats(poll_msg.id, member.id, row["seats"],
+                        by=message.author.id)
+        done.append((member, row["seats"], member.id in voters))
+        if member.id not in voters:
+            pending.append(member.display_name)
+
+    if not done:
+        await message.reply(
+            "這個我沒辦法調 🥲\n" + "\n".join(f"・{m}" for m in missing[:5]),
+            mention_author=False)
+        return
+
+    # 設了席次就把這場投票納入追蹤，收盤時才會公布人數
+    if polls.tracked(poll_msg.id) is None:
+        ends = poll_msg.poll.expiry
+        polls.remember(poll_msg.id, message.channel.id, message.guild.id,
+                       opener or message.author.id,
+                       poll_msg.poll.question.text or "", "",
+                       ends.astimezone().replace(tzinfo=None) if ends
+                       else datetime.now() + timedelta(hours=24))
+
+    seats = polls.seats_for(poll_msg.id)
+    head = sum(seats.get(v, 1) for v in voters) or 0
+    lines = [f"・**{m.display_name}** → {n} 位"
+             + ("" if voted else "（他還沒投，投了才算）")
+             for m, n, voted in done]
+    extra = ""
+    if missing:
+        extra = "\n-# 這幾個我沒處理：" + "、".join(missing[:4])
+    note = ""
+    if pending:
+        note = (f"\n-# {('、'.join(pending))} 還沒投票 —— "
+                f"他那一位朋友要等他投了才知道算到哪個選項。")
+    await message.reply(
+        f"🪑 好，這場投票的人數我記起來了：\n" + "\n".join(lines)
+        + f"\n-# 目前投票的人加起來是 **{head} 位**。"
+        + note + extra,
+        mention_author=False)
+    logger.info("🪑 %s 調整投票 #%d 的席次：%s", message.author.display_name,
+                poll_msg.id,
+                "、".join(f"{m.display_name}={n}" for m, n, _ in done))
+
+
+async def handle_poll_status(message: discord.Message, keyword: str) -> None:
+    """「現在幾個人要去？」—— 投票還在跑的時候看目前狀況。
+
+    **要訂位的人在意的是人數不是票數**，所以把兩個都講，
+    有人代表多位的時候特別標出來。
+    """
+    if message.guild is None:
+        await message.reply("投票在伺服器的頻道裡才有 🌸", mention_author=False)
+        return
+    poll_msg = await _find_poll(message.channel, keyword)
+    if poll_msg is None:
+        # 進行中的找不到 → 看看是不是剛結束的那個
+        poll_msg = await _find_poll(message.channel, keyword, only_live=False)
+    if poll_msg is None:
+        await message.reply("這個頻道裡沒有我開的投票耶 🥲", mention_author=False)
+        return
+
+    seats = polls.seats_for(poll_msg.id)
+    result = await polls.tally(poll_msg.poll, seats)
+    ended = poll_msg.poll.has_ended() is True
+
+    embed = discord.Embed(
+        title="🗳️ 投票結束了" if ended else "🗳️ 目前的狀況",
+        description=f"**{poll_msg.poll.question.text}**\n\n{result.text()}",
+        color=0xFFB7C5)
+    if not result.nobody_voted:
+        heads = result.winner_heads
+        lead = "、".join(result.winners)
+        embed.add_field(
+            name="現在領先的",
+            value=(f"**{lead}**"
+                   + (f"　→　**{heads} 位**" if result.weighted else
+                      f"　→　**{heads} 票**")
+                   + ("\n-# 最高票平手，還沒分出來。" if result.tied else "")),
+            inline=False)
+    if seats:
+        voted = await _poll_voters(poll_msg.poll)
+        extra = [f"<@{uid}> {n} 位" for uid, n in seats.items() if uid in voted]
+        waiting = [f"<@{uid}>" for uid in seats if uid not in voted]
+        bits = []
+        if extra:
+            bits.append("、".join(extra))
+        if waiting:
+            bits.append("還沒投：" + "、".join(waiting))
+        if bits:
+            embed.add_field(name="🪑 代表多位的人", value="\n".join(bits),
+                            inline=False)
+    if not ended and poll_msg.poll.expiry:
+        embed.add_field(name="什麼時候截止",
+                        value=f"<t:{int(poll_msg.poll.expiry.timestamp())}:R>",
+                        inline=False)
+    embed.set_footer(
+        text=("票數已經定案" if ended
+              else "投票還在進行，票數可能還會變")
+             + "｜想調人數就說「某某帶一位朋友」")
+    await message.reply(embed=embed, mention_author=False,
+                        allowed_mentions=discord.AllowedMentions.none())
+
+
+async def handle_poll_end(message: discord.Message, keyword: str) -> None:
+    """提前把一個投票收掉。在這個頻道最近的訊息裡找她開的投票。"""
+    if message.guild is None:
+        await message.reply("投票只在伺服器的頻道裡 🌸", mention_author=False)
+        return
+    found = await _find_poll(message.channel, keyword)
+    if found is None:
+        await message.reply("在這個頻道找不到我開的投票耶 🥲", mention_author=False)
+        return
+
+    allowed = polls.may_end(found, message.author, bot.user.id)
+    if not allowed.ok:
+        await message.reply(f"{allowed.why} 🌸", mention_author=False)
+        return
+    try:
+        await found.end_poll()
+    except discord.HTTPException as e:
+        await message.reply(f"收不掉 🥲（{e}）", mention_author=False)
+        return
+    logger.info("🗳️ %s 提前結束投票 #%d", message.author.display_name, found.id)
+    await message.reply(f"🗳️ 收掉了 → {found.jump_url}\n"
+                        f"-# 票數要等 Discord 結算一下才會定案。",
+                        mention_author=False)
+
+
+# ═══════════════════════════════════════════════════════
 # 每日／每週匯報 📰（模組在 digest.py）
 # ═══════════════════════════════════════════════════════
 
@@ -7867,6 +8249,134 @@ async def post_digests():
 
 @post_digests.before_loop
 async def _before_digests():
+    await bot.wait_until_ready()
+
+
+@tasks.loop(minutes=config.POLL_TICK_MINUTES)
+async def close_polls():
+    """投票到期 → 公布結果 → 有掛後續任務就接著去做。
+
+    只看 `polls.due()` 那張小清單（掛了後續任務、或有人設過席次的投票），
+    不是去掃所有頻道的歷史。
+    """
+    if not config.POLL_ENABLED:
+        return
+    for row in polls.due():
+        mid = row["message_id"]
+        try:
+            channel = bot.get_channel(row["channel_id"])
+            if channel is None:
+                polls.settle(mid, polls.SKIPPED, "頻道不見了")
+                continue
+            try:
+                msg = await channel.fetch_message(mid)
+            except discord.NotFound:
+                # 投票被刪掉了 —— 後續任務跟著取消，不要對著一個不存在的
+                # 投票結果去訂位
+                polls.forget(mid)
+                logger.info("🗳️ 投票 #%d 被刪掉了，後續任務一起取消", mid)
+                continue
+
+            poll = msg.poll
+            if poll is None:
+                polls.settle(mid, polls.SKIPPED, "那則訊息上已經沒有投票了")
+                continue
+            # has_ended() 沒有結果可看時會回 None —— **None 也算「還沒確定結束」**。
+            # 當成已結束的話會拿到一張全零的票數，然後宣布「沒有人投票」。
+            if poll.has_ended() is not True:
+                # Discord 還沒結算。給它一點時間，太久就自己收掉 ——
+                # 太早動手會拿到不準的票數
+                late = datetime.now() - datetime.fromisoformat(row["ends_at"])
+                if late.total_seconds() < config.POLL_FINALIZE_GRACE_MIN * 60:
+                    continue
+                with contextlib.suppress(discord.HTTPException):
+                    await msg.end_poll()
+                    msg = await channel.fetch_message(mid)
+                    poll = msg.poll
+
+            result = await polls.tally(poll, polls.seats_for(mid))
+            await _announce_poll(channel, row, msg, result)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("🗳️ 投票 #%d 收尾出錯：%s", mid, e)
+            polls.settle(mid, polls.SKIPPED, str(e)[:200])
+
+
+async def _announce_poll(channel, row, msg, result: polls.Tally) -> None:
+    """公布結果，該接著做事就去做。"""
+    mid, opener_id, task = row["message_id"], row["opener_id"], row["task"]
+    embed = discord.Embed(
+        title="🗳️ 投票結束了",
+        description=f"**{msg.poll.question.text}**\n\n{result.text()}",
+        color=0xFFB7C5)
+    if result.weighted and not result.nobody_voted:
+        embed.set_footer(text="括號裡是人數 —— 有人代表不只一位")
+
+    go, why = polls.should_run(result)
+    if task and not go:
+        embed.add_field(name="🤖 後續的事我先不做",
+                        value=f"{why}。\n-# 決定好再跟我說一聲就可以。",
+                        inline=False)
+    polls.settle(mid, polls.DONE, "" if go else why)
+    with contextlib.suppress(discord.HTTPException):
+        await channel.send(content=f"<@{opener_id}>" if task else None,
+                           embed=embed, reference=msg)
+    if not task or not go:
+        return
+
+    winner = result.winners[0]
+    heads = result.winner_heads
+    # **個資不能在公開頻道問。** 後續任務十之八九要填姓名電話，
+    # 所以整個任務搬到私訊裡跑 —— 連截圖都不會落到那個一千人的頻道。
+    dm = None
+    try:
+        user = bot.get_user(opener_id) or await bot.fetch_user(opener_id)
+        dm = user.dm_channel or await user.create_dm()
+        await dm.send(
+            f"🗳️ 「{msg.poll.question.text}」投完了，大家選的是 **{winner}**"
+            + (f"，加起來 **{heads} 位**。" if heads else "。")
+            + f"\n我這就去幫你「{polls.fill(task, winner)}」。\n"
+            f"-# 要填你的資料時我會在這裡問你，**送出之前也一定先問過你**。")
+    except (discord.Forbidden, discord.HTTPException, AttributeError) as e:
+        logger.info("🗳️ 投票 #%d 的後續任務：私訊不通（%s）", mid, e)
+        with contextlib.suppress(discord.HTTPException):
+            await channel.send(
+                f"<@{opener_id}> 我想接著幫你處理，但**私訊傳不到你** 🥺\n"
+                f"-# 這件事要用到你的個人資料，我不會在這個頻道問。"
+                f"把「允許伺服器成員私訊」打開再跟我說一聲就好。")
+        polls.settle(mid, polls.SKIPPED, "私訊不通，沒有在公開頻道問個資")
+        return
+
+    asyncio.create_task(_run_poll_followup(
+        dm, opener_id,
+        polls.task_with_result(task, winner, msg.poll.question.text, heads),
+        winner=winner, heads=heads))
+    logger.info("🗳️ 投票 #%d 收盤 → %s（%d 位），後續任務已在私訊開跑",
+                mid, winner, heads)
+
+
+async def _run_poll_followup(dm, opener_id: int, task: str, *,
+                             winner: str, heads: int) -> None:
+    """跑投票的後續任務，**不管成不成功都要回報下令的人**。
+
+    `run_browse_task` 本來就會把結果送回來，但它自己整個掛掉的時候不會 ——
+    而那正是最需要講一聲的時候：他交代了一件事、等了半小時，
+    然後什麼都沒發生，連「失敗了」都沒有。沉默是最糟的回報。
+    """
+    try:
+        await run_browse_task(dm, opener_id, task)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("🗳️ 投票後續任務整個失敗：%s", e)
+        with contextlib.suppress(discord.HTTPException):
+            await dm.send(
+                f"🥺 我去處理「{winner}」"
+                + (f"（{heads} 位）" if heads else "")
+                + f"的時候整個卡住了，這次沒辦法幫你弄完。\n"
+                f"-# 出錯的地方：{str(e)[:300]}\n"
+                f"-# **沒有送出任何東西**，你再跟我說一次我可以重來。")
+
+
+@close_polls.before_loop
+async def _before_polls():
     await bot.wait_until_ready()
 
 

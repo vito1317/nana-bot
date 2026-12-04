@@ -64,6 +64,7 @@ def save_settings(data: dict | None = None):
     current["EXPLAIN_ENABLED"] = EXPLAIN_ENABLED
     current["DIGEST_ENABLED"] = DIGEST_ENABLED
     current["SETTINGS_NL_ENABLED"] = SETTINGS_NL_ENABLED
+    current["POLL_ENABLED"] = POLL_ENABLED
 
     _SETTINGS_FILE.write_text(
         json.dumps(current, ensure_ascii=False, indent=2),
@@ -489,6 +490,37 @@ EXPLAIN_WRITE_PROMPT: str = """（系統提示：你人在 Discord 的一個頻�
 """
 
 
+# ── 用講的開投票 ────────────────────────────────────────
+# 開出來的是 Discord 原生投票。紅線在 polls.py，這邊只放數字。
+POLL_ENABLED: bool = _saved.get("POLL_ENABLED", True)
+POLL_QUESTION_MAX: int = 300        # Discord 的上限
+POLL_OPTION_MAX: int = 55           # Discord 的上限
+POLL_MAX_OPTIONS: int = 10          # Discord 的上限
+POLL_DEFAULT_HOURS: int = int(os.getenv("POLL_DEFAULT_HOURS", "24"))
+POLL_MAX_HOURS: int = 768           # Discord 的上限（32 天）
+# 後續任務（投完之後要接著做的事）的描述長度
+POLL_AFTER_MAX: int = int(os.getenv("POLL_AFTER_MAX", "300"))
+# 防洗版：同一個人／同一個頻道在這段時間內最多開幾個
+POLL_MAX_PER_USER: int = int(os.getenv("POLL_MAX_PER_USER", "2"))
+POLL_USER_WINDOW_S: int = int(os.getenv("POLL_USER_WINDOW_S", "900"))
+POLL_MAX_PER_CHANNEL: int = int(os.getenv("POLL_MAX_PER_CHANNEL", "4"))
+POLL_CHANNEL_WINDOW_S: int = int(os.getenv("POLL_CHANNEL_WINDOW_S", "3600"))
+# 確認卡多久沒按就失效（秒）
+POLL_CONFIRM_TTL: int = int(os.getenv("POLL_CONFIRM_TTL", "180"))
+# 排程每幾分鐘看一次「有沒有投票到期了該接著做事」
+POLL_TICK_MINUTES: int = int(os.getenv("POLL_TICK_MINUTES", "3"))
+# 到期之後等多久還沒看到 Discord 結算，就自己把它收掉（分鐘）。
+# Discord 的結算有時候會慢個幾分鐘，太早動手會拿到不準的票數。
+POLL_FINALIZE_GRACE_MIN: int = int(os.getenv("POLL_FINALIZE_GRACE_MIN", "10"))
+# 「結束那個投票」時往回翻幾則訊息找
+POLL_SEARCH_BACK: int = int(os.getenv("POLL_SEARCH_BACK", "80"))
+# 一個人最多能代表幾位（「毛毛站兩位」）。設上限是因為這個數字會變成
+# 真的訂位人數 —— 聽岔成 50 位，餐廳那邊就是 50 個空位。
+POLL_MAX_SEATS: int = int(os.getenv("POLL_MAX_SEATS", "10"))
+# 一句話最多同時調幾個人（「毛毛、vito、橋本都各帶一位」）
+POLL_MAX_SEAT_ROWS: int = int(os.getenv("POLL_MAX_SEAT_ROWS", "12"))
+
+
 # ── 用講的改設定 ────────────────────────────────────────
 # 管理員直接跟她說「把自動科普關掉」就會改。紅線在 settings_nl.py。
 SETTINGS_NL_ENABLED: bool = _saved.get("SETTINGS_NL_ENABLED", True)
@@ -885,6 +917,22 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
   只留「地點＋機構類型＋要辦的事」，**不要整句話**、不要「幫我」「因為我發燒了」
   這種講給人聽的字 —— 那會搜出一堆不相干的東西。
   只有「要在網站上動手做事」才用這個；單純問事實用 none（那條路會自己去搜尋）。
+- poll_create — **開一個投票**（「開投票問大家週六去哪」「在 #閒聊 投票選餐廳」）
+  question 放題目、options 放選項陣列（2～10 個）、channel 放他指定的頻道名
+  （沒指定就留空＝開在現在這個頻道）、hours 放要投多久（沒講就留空＝一天）、
+  multi 是能不能複選、**after 放「投完之後要接著做的事」**
+  （「投完幫我去訂位」→ after: "去 {{結果}} 的官網訂位"；沒講就留空）。
+  **after 裡面可以寫 `{{結果}}` 當佔位符**，投票結束後會原地換成得票最高的選項 ——
+  他講的句子裡有指到那個結果的時候就用（「去那家餐廳訂位」→「去 {{結果}} 訂位」）
+- poll_end — 提前結束一個投票（text 放他講的那個投票的關鍵字）
+- poll_status — **問現在的投票狀況**（「現在幾個人要去」「目前多少票」
+  「投到哪了」「結果怎樣」）。text 放他講的那個投票的關鍵字，沒講就留空
+- poll_seats — **某些人在投票裡代表幾個人**（要訂幾個位子用的）
+  people 放陣列，**一次可以好幾個人**：`[{{"who":"毛毛","plus":1}}, …]`
+  • who = 他講的那個名字，**原樣抄下來就好**（「毛毛」「vito」「橋本」），
+    不要自己補字也不要翻譯 —— 對應到真的是誰是程式的工作
+  • 「帶一位朋友」「+1」「多一個人」→ plus: 1
+  • 「站兩位」「算三個」「兩個人」→ seats: 2 / 3
 - weather — 查天氣（text 放地名，沒講就留空）
 - calc — 數學計算（text 放**純算式**，例如 "1234*56/7"，不要有中文）
 - none — 不需要工具
@@ -902,6 +950,10 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
   • 「偷偷提醒我」「不要讓別人看到」「私訊我就好」→ private: true
 - 他在講「那則提醒不要給大家看到」「吃藥那個貼在頻道就好」這種
   **只想換投遞方式**的話 → remind_where，不要用 remind_create 再設一次
+- 投票的 options **要照他講的順序原樣寫**，不要自己加「其他」「都可以」。
+  他只講了題目沒講選項（「投票問大家要不要加班」）→ 給 ["要", "不要"]
+- **after 只有他真的講了「投完要做什麼」才填。** 沒講就留空 ——
+  自己腦補一個後續任務，等於投票結束後她會自己跑去做一件沒人交代的事
 - 只是聊天、抱怨、訴苦 → none
 - 提到過去的事（「昨天我忘了吃藥」）→ none
 - 問你自己的事、要你寫東西或翻譯 → none
@@ -921,6 +973,33 @@ AGENT_PROMPT_TEMPLATE: str = """你是奈奈的工具判斷器。使用者現在
 
 輸入：開會那則貼在頻道就好
 輸出：{{"action":"remind_where","text":"開會","private":false}}
+
+輸入：幫我在 #閒聊 開個投票，問大家週六要去哪間餐廳，選鼎泰豐、海底撈、再說
+輸出：{{"action":"poll_create","question":"週六要去哪間餐廳？","options":["鼎泰豐","海底撈","再說"],"channel":"閒聊"}}
+
+輸入：開投票問大家要不要加班，投完之後幫我去公司系統登記
+輸出：{{"action":"poll_create","question":"要不要加班？","options":["要","不要"],"after":"到公司系統登記加班"}}
+
+輸入：投票問大家這週五聚餐去哪，選鼎泰豐、海底撈，投三天，投完直接幫我訂位
+輸出：{{"action":"poll_create","question":"這週五聚餐去哪？","options":["鼎泰豐","海底撈"],"hours":72,"after":"去 {{結果}} 的官網訂位"}}
+
+輸入：把那個餐廳的投票結束掉
+輸出：{{"action":"poll_end","text":"餐廳"}}
+
+輸入：現在幾個人要去？
+輸出：{{"action":"poll_status","text":""}}
+
+輸入：餐廳那個投票目前多少票
+輸出：{{"action":"poll_status","text":"餐廳"}}
+
+輸入：毛毛會帶一位朋友一起去
+輸出：{{"action":"poll_seats","people":[{{"who":"毛毛","plus":1}}]}}
+
+輸入：毛毛、vito、橋本都各帶一位
+輸出：{{"action":"poll_seats","people":[{{"who":"毛毛","plus":1}},{{"who":"vito","plus":1}},{{"who":"橋本","plus":1}}]}}
+
+輸入：Kt 站三位，小美帶兩個朋友
+輸出：{{"action":"poll_seats","people":[{{"who":"Kt","seats":3}},{{"who":"小美","plus":2}}]}}
 
 輸入：幫我記一下要買牛奶
 輸出：{{"action":"todo_add","when":"","repeat":"none","text":"買牛奶"}}
